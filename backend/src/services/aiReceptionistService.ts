@@ -630,8 +630,11 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
 
     const modelosDisponibles = [
       process.env.GEMINI_MODEL,
-      'gemini-3-flash-preview',
+      'gemini-4-hydrogen',
+      'gemini-4-neon',
+      'gemini-flash-latest',
       'gemini-3.8-flash',
+      'gemini-3-flash-preview',
       'gemini-2.5-flash',
       'gemini-2.0-flash',
       'gemini-1.5-flash',
@@ -640,20 +643,28 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
     for (const modelo of modelosDisponibles) {
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent?key=${apiKey}`;
+        const thinkingCfg = modelo.includes('gemini-4')
+          ? { thinkingConfig: { thinkingLevel: 'LOW' } }
+          : (modelo.includes('gemini-3') || modelo.includes('gemini-2.5'))
+          ? { thinkingConfig: { thinkingBudget: 0 } }
+          : {};
         const res = await axios.post(
           endpoint,
           {
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
               temperature: 0.3,
-              maxOutputTokens: 1000,
-              ...(modelo.includes('gemini-3') || modelo.includes('gemini-2.5') ? { thinkingConfig: { thinkingBudget: 0 } } : {})
+              maxOutputTokens: modelo.includes('gemini-4') ? 2048 : 1000,
+              ...thinkingCfg,
             },
           },
-          { timeout: 8000 }
+          { timeout: 10000 }
         );
 
-        const respuesta = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        const parts = res.data?.candidates?.[0]?.content?.parts || [];
+        const respuesta =
+          parts.find((p: any) => !p?.thought && typeof p?.text === 'string')?.text ||
+          parts[0]?.text;
         if (respuesta) return normalizarHorasTextoA12h(respuesta.trim());
       } catch (e: any) {
         // Fallback al siguiente modelo

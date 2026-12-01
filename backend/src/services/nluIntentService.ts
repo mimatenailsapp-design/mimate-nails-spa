@@ -362,8 +362,11 @@ Devuelve ÚNICAMENTE un objeto JSON válido con este formato:
 
     const modelos = [
       process.env.GEMINI_MODEL,
-      'gemini-3-flash-preview',
+      'gemini-4-hydrogen',
+      'gemini-4-neon',
+      'gemini-flash-latest',
       'gemini-3.8-flash',
+      'gemini-3-flash-preview',
       'gemini-2.5-flash',
       'gemini-1.5-flash',
     ].filter(Boolean) as string[];
@@ -374,11 +377,18 @@ Devuelve ÚNICAMENTE un objeto JSON válido con este formato:
           endpoint,
           {
             contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { temperature: 0.1, responseMimeType: 'application/json' },
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: 'application/json',
+              ...(m.includes('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
+            },
           },
-          { timeout: 5000 }
+          { timeout: 8000 }
         );
-        const rawText = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+        const parts = res.data?.candidates?.[0]?.content?.parts || [];
+        const rawText =
+          parts.find((p: any) => !p?.thought && typeof p?.text === 'string')?.text ||
+          parts[0]?.text;
         if (rawText) {
           const parsed = JSON.parse(rawText);
           const canchaMatch = canchas.find((c) => c.id === parsed.canchaId);
