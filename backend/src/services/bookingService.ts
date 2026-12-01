@@ -110,6 +110,94 @@ export function formatearCuentasRecaudoMensaje(complejo: any): string {
 }
 
 /**
+ * Convierte una hora en formato "HH:mm" / "HH:mm:ss" a formato legible de 12 horas (ej: "9:30 am", "7:30 pm").
+ */
+export function formatearHora12h(horaRaw?: string | null, fallback: string = ''): string {
+  const raw = String(horaRaw || '').trim();
+  if (!raw) return fallback;
+
+  // Si ya trae am/pm (o a. m./p. m.), solo normalizar formato limpio
+  const matchYa12 = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])\.?\s*m\.?$/i);
+  if (matchYa12) {
+    let h = parseInt(matchYa12[1], 10);
+    const m = matchYa12[2];
+    const suf = matchYa12[3].toLowerCase() === 'p' ? 'pm' : 'am';
+    if (h === 0) h = 12;
+    else if (h > 12) h -= 12;
+    return `${h}:${m} ${suf}`;
+  }
+
+  const match24 = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?/);
+  if (!match24) return raw || fallback;
+
+  const hh = parseInt(match24[1], 10);
+  const mm = match24[2];
+  if (isNaN(hh) || hh < 0 || hh > 23) return raw || fallback;
+
+  const periodo = hh >= 12 ? 'pm' : 'am';
+  const hora12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${hora12}:${mm} ${periodo}`;
+}
+
+/**
+ * Formatea una fecha/timestamp a hora de 12 horas en zona horaria Colombia (ej: "3:30 pm").
+ */
+export function formatearFechaHora12h(fecha: Date | string, timeZone: string = 'America/Bogota'): string {
+  const d = fecha instanceof Date ? fecha : new Date(fecha);
+  if (isNaN(d.getTime())) return '';
+  const hhMm = d.toLocaleTimeString('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  return formatearHora12h(hhMm);
+}
+
+/**
+ * Normaliza cualquier hora en formato 24 horas presente en un texto libre (ej. respuestas de IA)
+ * a formato 12 horas con "am" y "pm", preservando URLs y timestamps ISO intactos.
+ */
+export function normalizarHorasTextoA12h(texto: string): string {
+  if (!texto) return texto;
+
+  const protegidos: string[] = [];
+  let protegido = texto.replace(/https?:\/\/\S+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?/g, (m) => {
+    const token = `__PROTECTED_TIME_TOKEN_${protegidos.length}__`;
+    protegidos.push(m);
+    return token;
+  });
+
+  // Normalizar "a. m." / "p. m." (incluyendo espacios no separables) a "am" / "pm"
+  protegido = protegido.replace(/(\b\d{1,2}:\d{2})[\s\u00a0]*([ap])\.?[\s\u00a0]*m\.?(?=\W|$)/gi, (_, hhmm, ap) => {
+    return `${hhmm} ${ap.toLowerCase()}m`;
+  });
+
+  // Convertir horas 24h (13:00-23:59, 00:00-00:59, 12:00-12:59 sin am/pm, y 01:00-09:59 con cero inicial sin am/pm)
+  protegido = protegido.replace(/(?<![:\d$])(\d{1,2}):(\d{2})(?![:\d])([\s\u00a0]*(?:am|pm)\b)?/gi, (full, hhStr, mmStr, ampmPart) => {
+    const hh = parseInt(hhStr, 10);
+    const mm = parseInt(mmStr, 10);
+    if (isNaN(hh) || isNaN(mm) || mm < 0 || mm > 59 || hh > 23) return full;
+
+    if (ampmPart) {
+      const suf = ampmPart.trim().toLowerCase();
+      const hora12 = hh % 12 === 0 ? 12 : hh % 12;
+      return `${hora12}:${mmStr} ${suf}`;
+    }
+
+    if ((hh >= 13 && hh <= 23) || hh === 0 || hh === 12 || (hh >= 1 && hh <= 9 && hhStr.startsWith('0'))) {
+      const periodo = hh >= 12 ? 'pm' : 'am';
+      const hora12 = hh % 12 === 0 ? 12 : hh % 12;
+      return `${hora12}:${mmStr} ${periodo}`;
+    }
+
+    return full;
+  });
+
+  return protegido.replace(/__PROTECTED_TIME_TOKEN_(\d+)__/g, (_, idx) => protegidos[Number(idx)] ?? '');
+}
+
+/**
  * Determina si una fecha (YYYY-MM-DD o timestamp ISO) corresponde al mes de diciembre (mes 12).
  * En temporada de diciembre SIEMPRE se exige anticipo aunque el switch general esté desactivado.
  */
@@ -760,11 +848,7 @@ export class BookingService {
         const complejo = cancha?.complejos as any;
 
         if (cliente?.telefono_wa) {
-          const horaStr = new Date(r.fecha_inicio).toLocaleTimeString('es-CO', {
-            hour: 'numeric',
-            minute: '2-digit',
-            timeZone: 'America/Bogota',
-          });
+          const horaStr = formatearFechaHora12h(r.fecha_inicio);
           const msgAviso =
             `🌸 *JL MÍMATE NAILS* 🌸\n\n` +
             `Hola *${cliente.nombre || 'Reina'}*, te informamos que tu turno para las *${horaStr}* ha sido liberado porque no recibimos el comprobante de anticipo dentro del tiempo límite.\n\n` +

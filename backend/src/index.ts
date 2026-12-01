@@ -22,6 +22,7 @@ import {
   esIdentificadorLid,
   extraerDigitosLid,
   obtenerNombreRealManicurista,
+  formatearFechaHora12h,
 } from './services/bookingService.js';
 import { AIReceptionistService } from './services/aiReceptionistService.js';
 import { BotExclusionsService } from './services/botExclusionsService.js';
@@ -1648,16 +1649,8 @@ app.patch('/api/reservas/:id/aprobar-anticipo', requireAdminAuth, async (req: Re
         day: 'numeric',
         timeZone: 'America/Bogota',
       });
-      const horaInicio = new Date(reservaHidratada.fecha_inicio).toLocaleTimeString('es-CO', {
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZone: 'America/Bogota',
-      });
-      const horaFin = new Date(reservaHidratada.fecha_fin).toLocaleTimeString('es-CO', {
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZone: 'America/Bogota',
-      });
+      const horaInicio = formatearFechaHora12h(reservaHidratada.fecha_inicio);
+      const horaFin = formatearFechaHora12h(reservaHidratada.fecha_fin);
 
       const saldoPendiente = (Number(reserva.valor_total) - Number(reserva.valor_anticipo_requerido)).toLocaleString('es-CO');
       const nombreEspecialista = obtenerNombreRealManicurista(cancha, 'Especialista');
@@ -2765,17 +2758,9 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
       year: 'numeric',
     });
 
-    const horaInicioFmt = dInicio.toLocaleTimeString('es-CO', {
-      hour: 'numeric',
-      minute: '2-digit',
-      timeZone: 'America/Bogota',
-    });
+    const horaInicioFmt = formatearFechaHora12h(dInicio);
 
-    const horaFinFmt = dFin.toLocaleTimeString('es-CO', {
-      hour: 'numeric',
-      minute: '2-digit',
-      timeZone: 'America/Bogota',
-    });
+    const horaFinFmt = formatearFechaHora12h(dFin);
 
     // Formulación del comprobante oficial / voucher de WhatsApp
     let voucherWhatsApp = '';

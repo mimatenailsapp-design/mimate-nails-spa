@@ -1,4 +1,4 @@
-import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, enriquecerCancha, esIdentificadorLid, extraerDigitosLid, obtenerNombreRealManicurista } from '../services/bookingService.js';
+import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, enriquecerCancha, esIdentificadorLid, extraerDigitosLid, obtenerNombreRealManicurista, formatearHora12h, formatearFechaHora12h } from '../services/bookingService.js';
 import { ReceiptVerificationService } from '../services/receiptVerificationService.js';
 import { AIReceptionistService, CitaActivaResumen, ContextoClientaCitas } from '../services/aiReceptionistService.js';
 import { NLUIntentService } from '../services/nluIntentService.js';
@@ -175,18 +175,8 @@ export class WhatsAppFlow {
           month: 'long',
           timeZone: 'America/Bogota',
         });
-        const horaInicio = dIni.toLocaleTimeString('es-CO', {
-          hour: 'numeric',
-          minute: '2-digit',
-          hour12: true,
-          timeZone: 'America/Bogota',
-        });
-        const horaFin = dFin.toLocaleTimeString('es-CO', {
-          hour: 'numeric',
-          minute: '2-digit',
-          hour12: true,
-          timeZone: 'America/Bogota',
-        });
+        const horaInicio = formatearFechaHora12h(dIni);
+        const horaFin = formatearFechaHora12h(dFin);
         const fechaCol = dIni.toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
         const matchServ = notasStr.match(/Servicio:\s*([^|[\n]+)/i);
         const servicio = matchServ?.[1]?.trim() || 'Servicio de uñas';
@@ -853,12 +843,13 @@ export class WhatsAppFlow {
         } else {
           // El horario solicitado no está disponible
           const nombreEsp = obtenerNombreRealManicurista(cancha);
+          const horaSolicitadaFmt = formatearHora12h(horaPrefix);
           const disponibles = horarios.filter((h) => h.disponible);
           if (disponibles.length === 0) {
             session.paso = 'SELECCION_FECHA';
             return {
               texto: `⚠️ *Horario no disponible*\n\n` +
-                `El turno de las *${horaPrefix}* para *${nombreEsp}* el *${fecha}* ya se encuentra reservado.\n\n` +
+                `El turno de las *${horaSolicitadaFmt}* para *${nombreEsp}* el *${fecha}* ya se encuentra reservado.\n\n` +
                 `❌ Lamentablemente no quedan más turnos libres para esta fecha en este espacio.\n` +
                 `👉 Por favor escribe otra fecha (ej. *"mañana"*, *"el sábado"*) o escribe *MENU*.`,
             };
@@ -869,13 +860,13 @@ export class WhatsAppFlow {
             const precioFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(h.precio);
             return {
               id: `hora_${h.hora_inicio.slice(0, 5)}`,
-              title: `${h.hora_inicio.slice(0, 5)} a ${h.hora_fin.slice(0, 5)}`.slice(0, 24),
+              title: `${formatearHora12h(h.hora_inicio)} a ${formatearHora12h(h.hora_fin)}`.slice(0, 24),
               description: `${precioFmt} • Disponible hoy`.slice(0, 72),
             };
           });
 
           const textoRespuesta = `⚠️ *Horario ocupado*\n\n` +
-            `El turno de las *${horaPrefix}* para *${nombreEsp}* el *${fecha}* ya fue reservado por otro usuario.\n\n` +
+            `El turno de las *${horaSolicitadaFmt}* para *${nombreEsp}* el *${fecha}* ya fue reservado por otro usuario.\n\n` +
             `✨ *¡Pero tenemos estos turnos disponibles para ti hoy con ${nombreEsp}!*:\n` +
             `Por favor selecciona tu horario alternativo del menú desplegable a continuación:`;
 
@@ -922,13 +913,14 @@ export class WhatsAppFlow {
 
         if (canchasLibres.length > 1) {
           session.paso = 'SELECCION_CANCHA';
+          const horaLibreFmt = formatearHora12h(hora);
           const rows: InteractiveRow[] = canchasLibres.map((c) => ({
             id: `cancha_${c.id}`,
             title: c.nombre.slice(0, 24),
-            description: `Libre a las ${hora.slice(0, 5)} • $${c.precio_estandar.toLocaleString('es-CO')}`.slice(0, 72),
+            description: `Libre a las ${horaLibreFmt} • $${c.precio_estandar.toLocaleString('es-CO')}`.slice(0, 72),
           }));
 
-          const textoResp = `📅 Para el *${fecha}* a las *${hora.slice(0, 5)}* tenemos disponibles los siguientes espacios en *${complejo.nombre}*:\n\n` +
+          const textoResp = `📅 Para el *${fecha}* a las *${horaLibreFmt}* tenemos disponibles los siguientes espacios en *${complejo.nombre}*:\n\n` +
             `👉 Selecciona en cuál de ellos deseas tu reserva o cita:`;
 
           return {
@@ -1426,7 +1418,7 @@ export class WhatsAppFlow {
       const precioFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(h.precio);
       filas1Hora.push({
         id: `hora_${h.hora_inicio.slice(0, 5)}`,
-        title: `${h.hora_inicio.slice(0, 5)} a ${h.hora_fin.slice(0, 5)} (1h)`.slice(0, 24),
+        title: `${formatearHora12h(h.hora_inicio)}-${formatearHora12h(h.hora_fin)} (1h)`.slice(0, 24),
         description: `${precioFmt} • 60 min`.slice(0, 72),
       });
     }
@@ -1440,7 +1432,7 @@ export class WhatsAppFlow {
         const precioTotalFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(precioTotal2h);
         filas2Horas.push({
           id: `hora2_${h1.hora_inicio.slice(0, 5)}`,
-          title: `${h1.hora_inicio.slice(0, 5)} a ${h2.hora_fin.slice(0, 5)} (2h)`.slice(0, 24),
+          title: `${formatearHora12h(h1.hora_inicio)}-${formatearHora12h(h2.hora_fin)} (2h)`.slice(0, 24),
           description: `${precioTotalFmt} • 120 min seguidos`.slice(0, 72),
         });
       }
@@ -1578,6 +1570,8 @@ export class WhatsAppFlow {
       });
 
       const totalFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(precioTotal);
+      const horaIniFmt = formatearHora12h(horaIniNorm);
+      const horaFinFmt = formatearHora12h(horaFinNorm);
 
       // CASO A: EL ESCENARIO NO EXIGE ABONO / ANTICIPO (CONFIRMACIÓN INMEDIATA)
       if (!exigeAnticipo) {
@@ -1593,7 +1587,7 @@ export class WhatsAppFlow {
               `🏢 Spa: *${complejo.nombre}*\n` +
               `💅 Especialista: *${nombreEspecialistaConfirm}*\n` +
               `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-              `⏰ Horario: *${horaIniNorm} - ${horaFinNorm}*\n` +
+              `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
               `💰 Valor: *${totalFmt}*\n\n` +
               `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
               `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
@@ -1607,7 +1601,7 @@ export class WhatsAppFlow {
             `🏢 Spa: *${complejo.nombre}*\n` +
             `💅 Especialista: *${nombreEspecialistaConfirm}*\n` +
             `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-            `⏰ Horario: *${horaIniNorm} - ${horaFinNorm}*\n` +
+            `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
             `💰 Valor: *${totalFmt}*\n\n` +
             `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
             `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
@@ -1628,7 +1622,7 @@ export class WhatsAppFlow {
           `🏢 Spa: *${complejo.nombre}*\n` +
           `💅 Especialista: *${obtenerNombreRealManicurista(session.canchaSeleccionada)}*\n` +
           `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-          `⏰ Horario: *${horaIniNorm} - ${horaFinNorm}*\n` +
+          `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
           `💰 Total: *${totalFmt}*\n` +
           (Number(reserva.valor_anticipo_requerido) >= precioTotal
             ? `💵 Valor a transferir (100% del servicio): *${anticipoFmt}*\n` +
@@ -1814,7 +1808,7 @@ export class WhatsAppFlow {
             `🏢 Spa: *${complejo.nombre}*\n` +
             `💅 Especialista: *${obtenerNombreRealManicurista(session.canchaSeleccionada)}*\n` +
             `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-            `⏰ Horario: *${session.horarioSeleccionado?.hora_inicio.slice(0, 5)} - ${session.horarioSeleccionado?.hora_fin.slice(0, 5)}*\n\n` +
+            `⏰ Horario: *${formatearHora12h(session.horarioSeleccionado?.hora_inicio)} a ${formatearHora12h(session.horarioSeleccionado?.hora_fin)}*\n\n` +
             `🔔 Te enviaremos un recordatorio previo a tu cita. ¡Nos vemos para consentirte reina! 💕💅`,
         };
       }
@@ -1950,11 +1944,7 @@ export class WhatsAppFlow {
       if (analisis.es_comprobante_bancario === false) {
         const clienteNombre = reservaTarget.clientes?.nombre || 'reina';
         const nombreManicurista = obtenerNombreRealManicurista(reservaTarget.canchas, 'tu manicurista');
-        const horaInicio = new Date(reservaTarget.fecha_inicio).toLocaleTimeString('es-CO', {
-          hour: 'numeric',
-          minute: '2-digit',
-          timeZone: 'America/Bogota',
-        });
+        const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
         const anticipoFmt = '$' + Number(anticipoRequerido).toLocaleString('es-CO');
 
         let tiempoRestanteMsg = 'tienes hasta 30 minutos desde tu pre-reserva antes de que el turno se libere automáticamente';
@@ -2073,17 +2063,9 @@ export class WhatsAppFlow {
         month: 'long',
         timeZone: 'America/Bogota',
       });
-      const horaInicio = new Date(reservaTarget.fecha_inicio).toLocaleTimeString('es-CO', {
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZone: 'America/Bogota',
-      });
+      const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
       const horaFin = reservaTarget.fecha_fin
-        ? new Date(reservaTarget.fecha_fin).toLocaleTimeString('es-CO', {
-            hour: 'numeric',
-            minute: '2-digit',
-            timeZone: 'America/Bogota',
-          })
+        ? formatearFechaHora12h(reservaTarget.fecha_fin)
         : '';
 
       const abonoFmt = '$' + Number(abonoMonto).toLocaleString('es-CO');
@@ -2147,12 +2129,7 @@ export class WhatsAppFlow {
       const clienteNombre = reservaTarget.clientes?.nombre || 'reina';
       const nombreManicurista = obtenerNombreRealManicurista(reservaTarget.canchas, 'tu manicurista');
 
-        const horaInicio = new Date(reservaTarget.fecha_inicio).toLocaleTimeString('es-CO', {
-          timeZone: 'America/Bogota',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        });
+        const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
 
         const fechaCita = new Date(reservaTarget.fecha_inicio).toLocaleDateString('es-CO', {
           timeZone: 'America/Bogota',
@@ -2500,12 +2477,7 @@ export class WhatsAppFlow {
       day: '2-digit',
       month: '2-digit',
     });
-    const horaInicio = new Date(primeraCita.fecha_inicio).toLocaleTimeString('es-CO', {
-      timeZone: 'America/Bogota',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    }).toLowerCase().replace(/\s+/g, ' ');
+    const horaInicio = formatearFechaHora12h(primeraCita.fecha_inicio);
 
     const nombresEspecialistas = Array.from(
       new Set(citasDelMismoDia.map((c) => obtenerNombreRealManicurista(c.canchas, 'tu especialista')))

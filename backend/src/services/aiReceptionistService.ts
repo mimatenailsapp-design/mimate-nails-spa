@@ -1,7 +1,7 @@
 import axios from 'axios';
 import fs from 'fs';
 import path from 'path';
-import { Complejo, getMontoAnticipoFijo, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio } from './bookingService.js';
+import { Complejo, getMontoAnticipoFijo, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, formatearHora12h, normalizarHorasTextoA12h } from './bookingService.js';
 
 export interface ComplejoKnowledge {
   nombre?: string;
@@ -513,8 +513,8 @@ export class AIReceptionistService {
     yaTieneLink: boolean = false,
     contextoClienta?: ContextoClientaCitas
   ): Promise<string | null> {
-    const apertura = complejo.hora_apertura ? complejo.hora_apertura.slice(0, 5) : '09:30';
-    const cierre = complejo.hora_cierre ? complejo.hora_cierre.slice(0, 5) : '17:30';
+    const apertura = formatearHora12h(complejo.hora_apertura, '9:30 am');
+    const cierre = formatearHora12h(complejo.hora_cierre, '5:30 pm');
     const direccion = complejo.direccion || 'Calle 66 bis #26-57, Cuba, Pereira';
     const ciudad = complejo.ciudad || 'Pereira, Risaralda, Colombia';
     const info = this.getConocimientoComplejo(complejo);
@@ -625,7 +625,7 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
 2. LO QUE NO SEPAS O NO ESTÉ AQUÍ, NO LO INVENTES: Si el cliente pregunta por promociones no oficiales (como 2x1 o descuentos especiales), venta de esmaltes al por mayor, cursos, convenios o cualquier tema del que no tengas certeza en esta ficha técnica, NUNCA inventes precios, condiciones ni respuestas al azar. Di amablemente que no dispones de esa información y sugiérele escribir la palabra *ASESOR* para que nuestra encargada le responda personalmente al WhatsApp ${complejo.telefono_whatsapp || ''}.
 3. PREGUNTAS FUERA DE CONTEXTO: Si preguntan sobre temas totalmente ajenos al negocio (política, cultura general, etc.), responde amablemente que eres la recepcionista virtual de JL Mímate Nails Spa y que estás para asesorarle en servicios de uñas y citas.
 4. NO CONFIRMAR CITAS EN EL CHAT: No inventes que ya le apartaste o modificaste la cita en el chat. Recuerda que las citas se reservan o reagendan mediante el enlace oficial.${yaTieneLink || (contextoClienta && contextoClienta.citasActivas.length > 0) ? ' NO repitas el link general de bienvenida ni insistas con entrar a la web a menos que ella lo pida expresamente.' : ` Guía siempre a la clienta a revisar disponibilidad real y reservar en: ${baseUrl}`}
-5. FORMATO Y DURACIONES: Si preguntan precio o duración, indícalo exactamente expresando siempre la duración en minutos (ej: 60 min, 90 min, 120 min). Responde en máximo 3 a 4 oraciones cortas con tono cálido ("¡Hola reina!", "¡Claro que sí hermosa!") y emojis sutiles (💅🌸✨).
+5. FORMATO, DURACIONES Y HORAS (OBLIGATORIO 12H): Si preguntan precio o duración, indícalo exactamente expresando siempre la duración en minutos (ej: 60 min, 90 min, 120 min). Escribe SIEMPRE todas las horas en formato 12 horas con "am" y "pm" (ej: 9:30 am, 3:30 pm, 7:30 pm); NUNCA uses formato 24 horas ni horario militar (prohibido escribir 13:00, 15:00, 17:30, 19:30 o 09:30 sin am/pm). Responde en máximo 3 a 4 oraciones cortas con tono cálido ("¡Hola reina!", "¡Claro que sí hermosa!") y emojis sutiles (💅🌸✨).
 6. QUEJAS, RECLAMOS, PROBLEMAS O INCONSISTENCIAS (DERIVACIÓN INMEDIATA): Si detectas que la clienta expresa cualquier queja, reclamo, inconformidad, problema con un servicio/garantía o inconsistencia con su cita, horario, especialista o pago/abono, inicia tu respuesta EXACTAMENTE con la etiqueta [DERIVAR_ASESOR] al comienzo del texto y responde con empatía explicando que ya mismo pasamos su caso a nuestra encargada para darle solución oportuna (PROHIBIDO pedirle que escriba *ASESOR*).`;
 
     const modelosDisponibles = [
@@ -654,7 +654,7 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
         );
 
         const respuesta = res.data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (respuesta) return respuesta.trim();
+        if (respuesta) return normalizarHorasTextoA12h(respuesta.trim());
       } catch (e: any) {
         // Fallback al siguiente modelo
       }
@@ -677,8 +677,8 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
     const tieneCitasActivas = Boolean(contextoClienta && contextoClienta.citasActivas.length > 0);
     const pie = yaTieneLink || tieneCitasActivas ? '' : `\n\n📅 *Puedes elegir tu horario y agendar directamente aquí:*\n👉 ${baseUrl}`;
     const info = this.getConocimientoComplejo(complejo);
-    const apertura = complejo.hora_apertura ? complejo.hora_apertura.slice(0, 5) : '09:30';
-    const cierre = complejo.hora_cierre ? complejo.hora_cierre.slice(0, 5) : '17:30';
+    const apertura = formatearHora12h(complejo.hora_apertura, '9:30 am');
+    const cierre = formatearHora12h(complejo.hora_cierre, '5:30 pm');
     const direccion = complejo.direccion || 'Calle 66 bis #26-57, Cuba, Pereira';
     const exigeAnticipo = Number(complejo.porcentaje_anticipo_minimo) > 0;
     const montoAbono = getMontoAnticipoFijo(complejo);

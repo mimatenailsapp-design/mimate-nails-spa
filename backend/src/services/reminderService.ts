@@ -1,19 +1,13 @@
 import { supabase } from '../config/supabase.js';
 import { BaileysService } from './baileysService.js';
-import { requiereAnticipoParaFecha, obtenerNombreRealManicurista } from './bookingService.js';
+import { requiereAnticipoParaFecha, obtenerNombreRealManicurista, formatearFechaHora12h } from './bookingService.js';
 
 export class ReminderService {
   /**
-   * Helper para formatear la hora en formato 12 horas con a.m. / p.m. (ej: 9:30 a.m., 1:00 p.m.)
+   * Helper para formatear la hora en formato 12 horas con am / pm (ej: 9:30 am, 1:00 pm)
    */
   private static formatearHora12(d: Date): string {
-    const raw = d.toLocaleTimeString('es-CO', {
-      timeZone: 'America/Bogota',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    });
-    return raw.toLowerCase().replace(/\s+/g, ' ');
+    return formatearFechaHora12h(d);
   }
 
   /**
