@@ -549,6 +549,19 @@ export class BaileysService {
       });
       this.socket = currentSocket;
 
+      // Diagnóstico ligero de tramas entrantes directas (solo chats 1:1, sin grupos ni estados)
+      currentSocket.ws.on('CB:message', (node: any) => {
+        try {
+          const from = String(node?.attrs?.from || '');
+          if (!from || isJidGroup(from) || isJidBroadcast(from) || from.endsWith('@newsletter') || from.includes('@broadcast')) {
+            return;
+          }
+          console.log(
+            `[Baileys] 📡 Trama CB:message recibida de=${from} tipo=${node?.attrs?.type || 'text'} offline=${Boolean(node?.attrs?.offline)} id=${node?.attrs?.id || ''}`
+          );
+        } catch {}
+      });
+
       // Garantizar que ningún evento entrante quede retenido en el buffer interno de Baileys
       if (this.flushInterval) clearInterval(this.flushInterval);
       this.flushInterval = setInterval(() => {
@@ -745,6 +758,10 @@ export class BaileysService {
       // Si es un eco antiguo emitido por una instancia previa de Baileys (3EB0...), acusar recibo para limpiarlo de la cola
       if (m.messageStubType === 2 && m.key?.fromMe && m.key?.id?.startsWith('3EB0') && rawJid) {
         this.socket.sendReceipt(rawJid, undefined, [m.key.id], 'sender' as any).catch(() => {});
+      } else if (rawJid && !isJidGroup(rawJid) && !isJidBroadcast(rawJid) && !rawJid.endsWith('@newsletter')) {
+        console.warn(
+          `[Baileys] ⚠️ Mensaje entrante sin cuerpo descifrado de ${rawJid} (fromMe=${Boolean(m.key?.fromMe)}, stubType=${m.messageStubType}, params=${JSON.stringify(m.messageStubParameters || [])})`
+        );
       }
       return;
     }
