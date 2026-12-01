@@ -380,7 +380,7 @@ app.all('/webhook', (req: Request, res: Response) => {
 
 // Forzar sincronización dinámica de LIDs de WhatsApp (solo administración)
 app.get(['/api/baileys/sync-lids', '/api/debug/sync-lids'], requireAdminAuth, async (req: Request, res: Response) => {
-  await BaileysService.sincronizarLids();
+  await BaileysService.sincronizarLids(true);
   return res.json({
     ok: true,
     lids_mapeados: Array.from(BaileysService.lidToPhoneMap.entries()),

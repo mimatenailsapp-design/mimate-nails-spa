@@ -87,6 +87,47 @@ export class BaileysService {
   private static isStarting = false;
   private static reconectarTimeout: NodeJS.Timeout | null = null;
   private static flushInterval: NodeJS.Timeout | null = null;
+  private static watchdogInterval: NodeJS.Timeout | null = null;
+  private static unsubProcess: (() => void) | null = null;
+  private static colasPorChat = new Map<string, Promise<void>>();
+
+  private static encolarMensajeChat(claveChat: string, tarea: () => Promise<void>): void {
+    const clave = claveChat || 'global';
+    const previa = this.colasPorChat.get(clave) || Promise.resolve();
+    const siguiente = previa
+      .catch(() => {})
+      .then(tarea)
+      .catch((err) => {
+        console.error('[Baileys] Error procesando mensaje:', err);
+        this.addDebugEvent('ERROR_UPSERT_ITEM', { error: String(err) });
+      })
+      .finally(() => {
+        if (this.colasPorChat.get(clave) === siguiente) {
+          this.colasPorChat.delete(clave);
+        }
+      });
+    this.colasPorChat.set(clave, siguiente);
+  }
+
+  private static limpiarSocketPrevio(motivo?: string): void {
+    if (this.unsubProcess) {
+      try {
+        this.unsubProcess();
+      } catch {}
+      this.unsubProcess = null;
+    }
+    const prev = this.socket;
+    this.socket = null;
+    if (prev) {
+      try {
+        (prev.ev as any).removeAllListeners('event');
+        prev.ev.removeAllListeners('connection.update');
+        prev.ev.removeAllListeners('creds.update');
+        prev.ev.removeAllListeners('messages.upsert');
+        prev.end(motivo ? new Error(motivo) : undefined);
+      } catch {}
+    }
+  }
 
   // Mapeo oficial verificado directamente por los servidores de WhatsApp (onWhatsApp) y dispositivos autorizados
   public static lidToPhoneMap: Map<string, string> = new Map([
@@ -218,34 +259,46 @@ export class BaileysService {
           }
         } catch {}
       }
-      if (cargados > 0) {
-        console.log(`[Baileys] 🔗 ${cargados} mapeo(s) LID cargados desde sesión local.`);
+    } catch {}
+  }
+
+  /**
+   * Hidrata en memoria los vínculos LID -> teléfono ya guardados en Supabase sin consultar servidores de WhatsApp.
+   */
+  private static async cargarMapeosLidDesdeBD(): Promise<void> {
+    try {
+      const { data: filas } = await supabase
+        .from('clientes')
+        .select('telefono_wa, email')
+        .ilike('email', 'lid:%')
+        .limit(500);
+      if (!filas) return;
+      for (const c of filas) {
+        const lidEmail = extraerDigitosLid(c.email);
+        const rawPhone = String(c.telefono_wa || '').replace(/\D/g, '');
+        if (!lidEmail || !rawPhone || rawPhone.length < 10 || esIdentificadorLid(rawPhone)) continue;
+        const ten = rawPhone.slice(-10);
+        const phoneNorm = ten.startsWith('3') && ten.length === 10 ? `57${ten}` : rawPhone;
+        this.lidToPhoneMap.set(lidEmail, phoneNorm);
       }
     } catch {}
   }
 
   /**
-   * Sincroniza dinámicamente los LIDs de WhatsApp para los números reales registrados
+   * Sincroniza en segundo plano únicamente números pendientes sin LID mapeado (sin saturar WhatsApp ni los logs)
    */
   public static async sincronizarLids(forzar: boolean = false): Promise<void> {
     try {
-      if (!this.socket) return;
+      if (!this.socket || (!forzar && this.statusConexion !== 'CONECTADO')) return;
       const ahora = Date.now();
-      if (!forzar && ahora - this.ultimoSyncLids < 20000) {
-        return; // Evitar saturación de consultas hacia WhatsApp
+      if (!forzar && ahora - this.ultimoSyncLids < 15 * 60 * 1000) {
+        return; // Cooldown de 15 min para no saturar consultas IQ hacia WhatsApp
       }
       this.ultimoSyncLids = ahora;
-      // Extraer números reales registrados en el mapa oficial de LIDs
-      const phones = Array.from(this.lidToPhoneMap.values())
-        .map((n) => n.replace(/\D/g, ''))
-        .filter((n) => {
-          if (esIdentificadorLid(n)) return false;
-          const ten = n.length >= 10 ? n.slice(-10) : '';
-          return ten.startsWith('3') && ten.length === 10;
-        })
-        .map((n) => `57${n.slice(-10)}`);
 
-      // Cargar dinámicamente teléfonos reales de clientas de la base de datos para mapear sus LIDs automáticamente
+      const yaMapeados = new Set(Array.from(this.lidToPhoneMap.values()));
+      const pendientes: string[] = [];
+
       try {
         const { data: dbClientes } = await supabase
           .from('clientes')
@@ -259,11 +312,13 @@ export class BaileysService {
 
             const ten = raw.slice(-10);
             const phoneNorm = ten.startsWith('3') && ten.length === 10 ? `57${ten}` : raw;
-            phones.push(phoneNorm);
 
             const lidEmail = extraerDigitosLid(c.email);
-            if (lidEmail && !this.lidToPhoneMap.has(lidEmail)) {
+            if (lidEmail) {
               this.lidToPhoneMap.set(lidEmail, phoneNorm);
+              yaMapeados.add(phoneNorm);
+            } else if (!yaMapeados.has(phoneNorm) && phoneNorm.length <= 13) {
+              pendientes.push(phoneNorm);
             }
           }
         }
@@ -271,24 +326,31 @@ export class BaileysService {
         console.warn('[Baileys] Error cargando teléfonos para LIDs:', errClientes);
       }
 
-      const uniquePhones = Array.from(new Set(phones)).filter((p) => !esIdentificadorLid(p) && p.length <= 13);
+      const lotePendientes = Array.from(new Set(pendientes)).slice(0, 20);
 
-      if (uniquePhones.length > 0) {
-        // Enviar a WhatsApp SIN el signo '+'
-        const results = await this.socket.onWhatsApp(...uniquePhones);
+      if (lotePendientes.length > 0 && this.socket) {
+        const results: any = await Promise.race([
+          this.socket.onWhatsApp(...lotePendientes),
+          new Promise((resolve) => setTimeout(() => resolve(null), 8000)),
+        ]);
         if (results && Array.isArray(results)) {
-          this.addDebugEvent('SYNC_LIDS_SUCCESS', { count: results.length, items: results });
-          for (const r of (results as any[])) {
+          let nuevos = 0;
+          for (const r of results) {
             if (r.lid && r.jid) {
-              await this.registrarMapeoLidTelefono(String(r.lid), String(r.jid));
-              console.log(`[Baileys] 🔗 LID verificado con WhatsApp server: ${r.lid} -> ${r.jid}`);
+              const lidDigits = String(r.lid).split('@')[0].replace(/\D/g, '');
+              const yaExistia = this.lidToPhoneMap.has(lidDigits);
+              const ok = await this.registrarMapeoLidTelefono(String(r.lid), String(r.jid));
+              if (ok && !yaExistia) nuevos++;
             }
+          }
+          this.addDebugEvent('SYNC_LIDS_SUCCESS', { consultados: lotePendientes.length, nuevos });
+          if (forzar && nuevos > 0) {
+            console.log(`[Baileys] 🔗 Sincronización de LIDs completada (${nuevos} nuevos vinculados).`);
           }
         }
       }
     } catch (errSync: any) {
       this.addDebugEvent('SYNC_LIDS_ERROR', { error: errSync?.message || String(errSync) });
-      console.warn('[Baileys] Error sincronizando LIDs:', errSync);
     }
   }
 
@@ -339,10 +401,6 @@ export class BaileysService {
       let restaurados = 0;
       for (const [nombreArchivo, contenido] of Object.entries(bundle)) {
         const strContenido = contenido as string;
-        // Descartar sesiones unidireccionales corruptas (pendingPreKey) creadas por assertSessions forzado
-        if (nombreArchivo.startsWith('session-') && strContenido.includes('"pendingPreKey"')) {
-          continue;
-        }
         fs.writeFileSync(path.join(authDir, nombreArchivo), strContenido, 'utf-8');
         restaurados++;
       }
@@ -396,7 +454,7 @@ export class BaileysService {
     if (inmediato) {
       ejecutarRespaldo();
     } else {
-      this.debounceGuardado = setTimeout(ejecutarRespaldo, 4500);
+      this.debounceGuardado = setTimeout(ejecutarRespaldo, 2000);
     }
   }
 
@@ -415,16 +473,8 @@ export class BaileysService {
       this.reconectarTimeout = null;
     }
 
-    // Si ya existía un socket previo, desconectarlo y desvincular listeners para evitar colisiones
-    if (this.socket) {
-      try {
-        this.socket.ev.removeAllListeners('connection.update');
-        this.socket.ev.removeAllListeners('creds.update');
-        this.socket.ev.removeAllListeners('messages.upsert');
-        this.socket.end(undefined);
-      } catch (e) {}
-      this.socket = null;
-    }
+    // Si ya existía un socket previo, desvincular listeners primero y cerrarlo para evitar colisiones o bucles de reconexión
+    this.limpiarSocketPrevio('Reinicio de instancia Baileys');
 
     try {
       const authDir = path.join(process.cwd(), 'baileys_auth_info');
@@ -435,6 +485,7 @@ export class BaileysService {
       // 1. Restaurar sesión previa de Supabase si estamos en un contenedor nuevo (como Render)
       await this.restaurarSesionDesdeSupabase(authDir);
       await this.cargarMapeosLidLocales(authDir);
+      await this.cargarMapeosLidDesdeBD();
 
       const { state, saveCreds } = await useMultiFileAuthState(authDir);
       // Asegurar que cada nueva sesión Signal (session-*.json) o PreKey (pre-key-*.json) se respalde en Supabase
@@ -468,12 +519,13 @@ export class BaileysService {
         flushAll: (): void => {},
       };
 
-      // Blindaje de conexión: Browser Fingerprint oficial y keep-alive continuo anti-zombie
-      this.socket = makeWASocket({
+      // Blindaje de conexión: fireInitQueries desactivado para evitar Time-out 408 en 'init queries'
+      const currentSocket = makeWASocket({
         version,
         auth: state,
         logger: pino({ level: 'warn' }),
         browser: Browsers.windows('Desktop'),
+        fireInitQueries: false,
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: false,
@@ -481,8 +533,9 @@ export class BaileysService {
         shouldIgnoreJid: (jid) =>
           !jid ? false : Boolean(isJidBroadcast(jid) || isJidGroup(jid) || jid.endsWith('@newsletter') || jid.includes('@broadcast')),
         generateHighQualityLinkPreview: true,
-        defaultQueryTimeoutMs: 60000,
-        keepAliveIntervalMs: 25000,
+        connectTimeoutMs: 30000,
+        defaultQueryTimeoutMs: 20000,
+        keepAliveIntervalMs: 20000,
         emitOwnEvents: false,
         retryRequestDelayMs: 150,
         getMessage: async (key) => {
@@ -494,6 +547,7 @@ export class BaileysService {
           return undefined;
         },
       });
+      this.socket = currentSocket;
 
       // Garantizar que ningún evento entrante quede retenido en el buffer interno de Baileys
       if (this.flushInterval) clearInterval(this.flushInterval);
@@ -505,8 +559,29 @@ export class BaileysService {
         } catch (e) {}
       }, 300);
 
-      // Procesar todos los eventos de forma ordenada a través del buffer nativo de Baileys
-      this.socket.ev.process(async (events) => {
+      // Watchdog anti-zombie (detecta WebSockets colgados tras hibernación en Render)
+      if (this.watchdogInterval) clearInterval(this.watchdogInterval);
+      this.watchdogInterval = setInterval(() => {
+        try {
+          if (this.statusConexion !== 'CONECTADO' || !this.socket || this.isStarting) return;
+          const wsAny = (this.socket as any)?.ws;
+          const wsCerrado =
+            wsAny &&
+            (wsAny.isClosed === true ||
+              wsAny.isClosing === true ||
+              (typeof wsAny.isOpen === 'boolean' && !wsAny.isOpen) ||
+              (typeof wsAny.socket?.readyState === 'number' && wsAny.socket.readyState > 1));
+          if (wsCerrado) {
+            console.warn('⚠️ [Baileys] Socket inactivo detectado tras hibernación/red. Reconectando automáticamente...');
+            void this.reconectarSuave();
+          }
+        } catch {}
+      }, 45000);
+
+      // Procesar todos los eventos de forma ordenada verificando que provengan del socket activo actual
+      this.unsubProcess = currentSocket.ev.process(async (events) => {
+        if (this.socket !== currentSocket) return;
+
         // 1. Guardado de credenciales independiente y no bloqueante
         if (events['creds.update']) {
           try {
@@ -557,55 +632,67 @@ export class BaileysService {
               this.reconectarTimeout = setTimeout(() => this.iniciar(), 6000);
             } else if (debeReconectar) {
               // Retardo controlado para evitar spam o tormentas de reconexión
-              this.reconectarTimeout = setTimeout(() => this.iniciar(), 6000);
+              this.reconectarTimeout = setTimeout(() => this.iniciar(), 5000);
             }
           } else if (connection === 'open') {
             this.statusConexion = 'CONECTADO';
             this.qrCode = null;
-            this.addDebugEvent('CONEXION_ABIERTA', { usuario: this.socket?.user?.id });
+            this.addDebugEvent('CONEXION_ABIERTA', { usuario: currentSocket.user?.id });
             console.log('\n✅ ¡BAILEYS CONECTADO EXITOSAMENTE A WHATSAPP!');
-            console.log(`📱 Usuario conectado: ${this.socket?.user?.id || 'Sesión Activa'}\n`);
+            console.log(`📱 Usuario conectado: ${currentSocket.user?.id || 'Sesión Activa'}\n`);
             this.respaldarSesionEnSupabase(authDir);
-            setTimeout(() => this.sincronizarLids(), 3000);
+            setTimeout(() => {
+              if (this.socket === currentSocket && this.statusConexion === 'CONECTADO') {
+                void this.sincronizarLids();
+              }
+            }, 12000);
           }
         }
 
-      // 2B. Escuchar contactos entrantes para mapear LIDs <-> teléfonos reales automáticamente
-      const contactosActualizados = [
-        ...(events['contacts.upsert'] || []),
-        ...(events['contacts.update'] || []),
-      ] as any[];
-      if (contactosActualizados.length > 0) {
-        for (const c of contactosActualizados) {
-          const lidCandidate = c?.lid || (typeof c?.id === 'string' && c.id.endsWith('@lid') ? c.id : '');
-          const jidCandidate =
-            c?.jid || (typeof c?.id === 'string' && c.id.endsWith('@s.whatsapp.net') ? c.id : '');
-          if (lidCandidate && jidCandidate) {
-            await this.registrarMapeoLidTelefono(lidCandidate, jidCandidate);
+        // 2B. Escuchar contactos entrantes para mapear LIDs <-> teléfonos reales automáticamente
+        const contactosActualizados = [
+          ...(events['contacts.upsert'] || []),
+          ...(events['contacts.update'] || []),
+        ] as any[];
+        if (contactosActualizados.length > 0) {
+          for (const c of contactosActualizados) {
+            const lidCandidate = c?.lid || (typeof c?.id === 'string' && c.id.endsWith('@lid') ? c.id : '');
+            const jidCandidate =
+              c?.jid || (typeof c?.id === 'string' && c.id.endsWith('@s.whatsapp.net') ? c.id : '');
+            if (lidCandidate && jidCandidate) {
+              await this.registrarMapeoLidTelefono(lidCandidate, jidCandidate);
+            }
           }
         }
-      }
 
-      // 3. Procesar mensajes entrantes con máxima prioridad e inmediatez
-      if (events['messages.upsert']) {
-        const { messages, type } = events['messages.upsert'];
-        console.log(`[Baileys] 📥 Mensajes entrantes detectados (Cantidad: ${messages.length}, Tipo: ${type})`);
-        this.addDebugEvent('UPSERT_EVENTO', {
-          tipo: type,
-          cantidad: messages.length,
-          remitentes: messages.map((m) => m.key?.remoteJid),
-        });
+        // 3. Procesar mensajes entrantes por cola independiente por chat (sin bloquear otros chats ni ev.process)
+        if (events['messages.upsert']) {
+          const { messages, type } = events['messages.upsert'];
+          console.log(`[Baileys] 📥 Mensajes entrantes detectados (Cantidad: ${messages.length}, Tipo: ${type})`);
+          this.addDebugEvent('UPSERT_EVENTO', {
+            tipo: type,
+            cantidad: messages.length,
+            remitentes: messages.map((m) => m.key?.remoteJid),
+          });
 
-        for (const m of messages) {
-          try {
-            await this.procesarMensajeEntrante(m);
-          } catch (err) {
-            console.error('[Baileys] Error procesando mensaje:', err);
-            this.addDebugEvent('ERROR_UPSERT_ITEM', { error: String(err) });
+          const ahoraSeg = Math.floor(Date.now() / 1000);
+          for (const m of messages) {
+            if (type === 'append') {
+              const rawTs: any = m.messageTimestamp;
+              const tsSeg =
+                typeof rawTs === 'object' && rawTs !== null && 'low' in rawTs
+                  ? Number(rawTs.low)
+                  : Number(rawTs || 0);
+              // Ignorar historial antiguo (>10 min), pero sí atender mensajes offline recientes tras despertar de Render
+              if (tsSeg > 0 && ahoraSeg - tsSeg > 600) {
+                continue;
+              }
+            }
+            const claveChat = m.key?.remoteJid ? jidNormalizedUser(m.key.remoteJid) : 'global';
+            this.encolarMensajeChat(claveChat, () => this.procesarMensajeEntrante(m));
           }
         }
-      }
-    });
+      });
   } finally {
     this.isStarting = false;
   }
@@ -617,12 +704,11 @@ export class BaileysService {
   public static async desvincularYReiniciar(): Promise<void> {
     const authDir = path.join(process.cwd(), 'baileys_auth_info');
     try {
-      if (this.socket) {
-        try {
-          this.socket.end(new Error('Reinicio manual solicitado'));
-        } catch (e) {}
-        this.socket = null;
+      if (this.reconectarTimeout) {
+        clearTimeout(this.reconectarTimeout);
+        this.reconectarTimeout = null;
       }
+      this.limpiarSocketPrevio('Reinicio manual solicitado');
       fs.rmSync(authDir, { recursive: true, force: true });
       const complejos = await BookingService.getComplejos();
       if (complejos[0]?.id) {
@@ -705,25 +791,40 @@ export class BaileysService {
         if (candNorm && !isLidUser(candNorm)) {
           const resuelto = await this.registrarMapeoLidTelefono(lidRaw, candNorm);
           if (resuelto) {
-            console.log(`[Baileys] 🔗 LID ${lidRaw} resuelto desde metadata del mensaje -> ${resuelto}`);
             break;
           }
         }
       }
     }
 
-    // 2. Extraer teléfono limpio y resolver LID de WhatsApp si aplica
+    // 2. Extraer teléfono limpio y resolver LID de WhatsApp sin bloquear la respuesta
     let telefonoLimpio = normalizedJid.split('@')[0].replace(/\D/g, '');
     const esLid = isLidUser(normalizedJid);
 
     if (esLid && !this.lidToPhoneMap.has(telefonoLimpio)) {
-      await this.sincronizarLids();
+      try {
+        const resLid: any = await Promise.race([
+          supabase
+            .from('clientes')
+            .select('telefono_wa')
+            .eq('email', `lid:${telefonoLimpio}`)
+            .maybeSingle(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+        ]);
+        const telDb = String(resLid?.data?.telefono_wa || '').replace(/\D/g, '');
+        if (telDb && telDb.length >= 10 && !esIdentificadorLid(telDb)) {
+          const ten = telDb.slice(-10);
+          const phoneNorm = ten.startsWith('3') && ten.length === 10 ? `57${ten}` : telDb;
+          this.lidToPhoneMap.set(telefonoLimpio, phoneNorm);
+        } else {
+          void this.sincronizarLids();
+        }
+      } catch {}
     }
 
     if (this.lidToPhoneMap.has(telefonoLimpio)) {
       const telReal = this.lidToPhoneMap.get(telefonoLimpio)!;
       this.addDebugEvent('LID_RESUELTO', { lid: telefonoLimpio, telefonoReal: telReal });
-      console.log(`[Baileys] 🔄 Remitente LID ${telefonoLimpio} reconocido como teléfono real: ${telReal}`);
       telefonoLimpio = telReal;
     }
 
@@ -958,9 +1059,12 @@ export class BaileysService {
     let enviadoOk = false;
 
     if (!esProactivo) {
-      // 1. Simular presencia de "escribiendo..." (composing) solo en respuestas conversacionales
+      // 1. Simular presencia de "escribiendo..." (composing) con timeout corto para nunca bloquear el envío
       try {
-        await this.socket.sendPresenceUpdate('composing', targetJid);
+        await Promise.race([
+          this.socket.sendPresenceUpdate('composing', targetJid),
+          this.delay(2000),
+        ]);
       } catch (e) {
         // Ignorar si falla presencia
       }
@@ -971,15 +1075,23 @@ export class BaileysService {
 
       // 3. Pausar presencia
       try {
-        await this.socket.sendPresenceUpdate('paused', targetJid);
+        await Promise.race([
+          this.socket.sendPresenceUpdate('paused', targetJid),
+          this.delay(1500),
+        ]);
       } catch (e) {}
     } else {
       await this.delay(350);
     }
 
-    // 4. Envío garantizado del mensaje en formato texto estándar y seguro
+    // 4. Envío garantizado del mensaje en formato texto estándar con timeout anti-bloqueo
     try {
-      const sent = await this.socket.sendMessage(targetJid, { text: textoFinal });
+      const sent: any = await Promise.race([
+        this.socket.sendMessage(targetJid, { text: textoFinal }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Send message Timed Out (20s)')), 20000)
+        ),
+      ]);
       if (sent?.key?.id) {
         this.botEnviadosIds.add(sent.key.id);
         if (this.botEnviadosIds.size > 2000) this.botEnviadosIds.clear();
@@ -992,9 +1104,13 @@ export class BaileysService {
       const textoLog = textoFinal.replace(/\r?\n/g, ' \\n ');
       console.log(`[Baileys] 🤖 Respuesta enviada a ${targetJid}: "${textoLog}"`);
       enviadoOk = true;
-    } catch (sendErr) {
-      console.error('[Baileys] ❌ Error enviando mensaje a:', targetJid, sendErr);
+    } catch (sendErr: any) {
+      console.error('[Baileys] ❌ Error enviando mensaje a:', targetJid, sendErr?.message || sendErr);
       this.addDebugEvent('ERROR_ENVIO', { destinatario: targetJid, error: String(sendErr) });
+      const errMsg = String(sendErr?.message || '');
+      if (errMsg.includes('Connection Closed') || errMsg.includes('Timed Out')) {
+        void this.reconectarSuave();
+      }
 
       // Fallback: si falló el envío a un @lid, intentar enviar directamente al número telefónico normalizado @s.whatsapp.net
       if (isLidUser(targetJid)) {
@@ -1113,7 +1229,6 @@ export class BaileysService {
           }
           if (results[0].lid && results[0].jid) {
             await this.registrarMapeoLidTelefono(String(results[0].lid), String(results[0].jid));
-            console.log(`[Baileys] 🔗 LID dinámico asociado para destinataria ${results[0].jid}: ${results[0].lid}`);
           }
         }
       } catch (e) {
@@ -1137,13 +1252,17 @@ export class BaileysService {
 
   public static async reconectarSuave(): Promise<void> {
     try {
+      if (this.isStarting) return;
       this.addDebugEvent('RECONEXION_MANUAL', { timestamp: new Date().toISOString() });
-      if (this.socket) {
-        try {
-          (this.socket as any).end(new Error('Manual reconnect'));
-        } catch {}
+      if (this.reconectarTimeout) {
+        clearTimeout(this.reconectarTimeout);
+        this.reconectarTimeout = null;
       }
-      setTimeout(() => this.iniciar(), 2000);
+      this.statusConexion = 'CONECTANDO';
+      this.limpiarSocketPrevio('Reconexión suave');
+      this.reconectarTimeout = setTimeout(() => {
+        void this.iniciar();
+      }, 1500);
     } catch (e: any) {
       console.error('[Baileys] Error reconectando:', e?.message);
     }
@@ -1153,8 +1272,13 @@ export class BaileysService {
    * Estado actual de Baileys para consulta en endpoints
    */
   static getEstado() {
+    const wsAny = (this.socket as any)?.ws;
+    const wsInactivo =
+      this.statusConexion === 'CONECTADO' &&
+      wsAny &&
+      (wsAny.isClosed === true || wsAny.isClosing === true || (typeof wsAny.isOpen === 'boolean' && !wsAny.isOpen));
     return {
-      status: this.statusConexion,
+      status: wsInactivo ? 'CONECTANDO' : this.statusConexion,
       tieneQr: !!this.qrCode,
       qr: this.qrCode,
       whitelist: this.getWhitelist(),
