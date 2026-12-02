@@ -549,19 +549,6 @@ export class BaileysService {
       });
       this.socket = currentSocket;
 
-      // Diagnóstico ligero de tramas entrantes directas (solo chats 1:1, sin grupos ni estados)
-      currentSocket.ws.on('CB:message', (node: any) => {
-        try {
-          const from = String(node?.attrs?.from || '');
-          if (!from || isJidGroup(from) || isJidBroadcast(from) || from.endsWith('@newsletter') || from.includes('@broadcast')) {
-            return;
-          }
-          console.log(
-            `[Baileys] 📡 Trama CB:message recibida de=${from} tipo=${node?.attrs?.type || 'text'} offline=${Boolean(node?.attrs?.offline)} id=${node?.attrs?.id || ''}`
-          );
-        } catch {}
-      });
-
       // Garantizar que ningún evento entrante quede retenido en el buffer interno de Baileys
       if (this.flushInterval) clearInterval(this.flushInterval);
       this.flushInterval = setInterval(() => {
