@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { createHash } from 'crypto';
 import cors from 'cors';
 // @ts-ignore
 import compression from 'compression';
@@ -18,6 +19,10 @@ import {
   getTitularLimpio,
   formatearCuentasRecaudoMensaje,
   esDiaCerradoPorDomingo,
+  esIdentificadorLid,
+  extraerDigitosLid,
+  obtenerNombreRealManicurista,
+  formatearFechaHora12h,
 } from './services/bookingService.js';
 import { AIReceptionistService } from './services/aiReceptionistService.js';
 import { BotExclusionsService } from './services/botExclusionsService.js';
@@ -132,6 +137,15 @@ const bookingLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Has alcanzado el límite de intentos de agendamiento. Por favor espera unos minutos.' },
+});
+
+// Limiter para autocompletar nombre de clienta por número de teléfono
+const phoneLookupLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  max: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Demasiadas consultas seguidas. Intenta en unos minutos.' },
 });
 
 // Limiter para pruebas y simuladores
@@ -366,7 +380,7 @@ app.all('/webhook', (req: Request, res: Response) => {
 
 // Forzar sincronización dinámica de LIDs de WhatsApp (solo administración)
 app.get(['/api/baileys/sync-lids', '/api/debug/sync-lids'], requireAdminAuth, async (req: Request, res: Response) => {
-  await BaileysService.sincronizarLids();
+  await BaileysService.sincronizarLids(true);
   return res.json({
     ok: true,
     lids_mapeados: Array.from(BaileysService.lidToPhoneMap.entries()),
@@ -391,12 +405,20 @@ app.get(['/api/debug/whatsapp', '/api/baileys/status', '/api/baileys/diagnostico
       tieneQr: estado.tieneQr,
       qr: estado.qr,
       usuarioConectado: estado.usuarioConectado,
+      wsAbierto: estado.wsAbierto,
+      ultimoPingOkHaceSeg: estado.ultimoPingOkHaceSeg,
+      ultimoEventoHaceSeg: estado.ultimoEventoHaceSeg,
+      uptimeConexionSeg: estado.uptimeConexionSeg,
       proveedor: 'baileys',
       baileys: {
         status: estado.status,
         tieneQr: estado.tieneQr,
         qr: estado.qr,
         usuarioConectado: estado.usuarioConectado,
+        wsAbierto: estado.wsAbierto,
+        ultimoPingOkHaceSeg: estado.ultimoPingOkHaceSeg,
+        ultimoEventoHaceSeg: estado.ultimoEventoHaceSeg,
+        uptimeConexionSeg: estado.uptimeConexionSeg,
       },
     });
   }
@@ -404,6 +426,9 @@ app.get(['/api/debug/whatsapp', '/api/baileys/status', '/api/baileys/diagnostico
   return res.json({
     status: estado.status,
     tieneQr: estado.tieneQr,
+    wsAbierto: estado.wsAbierto,
+    ultimoPingOkHaceSeg: estado.ultimoPingOkHaceSeg,
+    uptimeConexionSeg: estado.uptimeConexionSeg,
     proveedor: 'baileys',
   });
 });
@@ -614,24 +639,80 @@ app.get(['/qr/image', '/api/baileys/qr.png'], (req: Request, res: Response) => {
  * Función central de despacho de mensajes de WhatsApp
  * Utiliza Baileys exclusivamente simulando tipeo humano y respetando lista blanca.
  */
+const mensajesDirectosEnviados = new Map<string, number>();
+const reintentosEnvioEnCurso = new Set<string>();
+const DEDUP_ENVIO_TTL_MS = 30 * 60 * 1000;
+
+function obtenerClaveDeduplicacionEnvio(cleanTo: string, message: string | BotResponse): string {
+  const texto = typeof message === 'string' ? message : JSON.stringify(message);
+  const hash = createHash('sha256').update(texto).digest('hex').slice(0, 16);
+  return `${cleanTo}|${hash}`;
+}
+
 async function enviarMensajeWhatsApp(
   to: string,
   message: string | BotResponse,
   _customToken?: string,
-  _customPhoneId?: string
+  _customPhoneId?: string,
+  _intento: number = 0
 ): Promise<boolean> {
   let cleanTo = String(to).replace(/\D/g, '');
   if (cleanTo.length === 10 && cleanTo.startsWith('3')) {
     cleanTo = `57${cleanTo}`;
   }
 
+  const claveDedup = obtenerClaveDeduplicacionEnvio(cleanTo, message);
+  const ahora = Date.now();
+
+  // Limpiar entradas expiradas periódicamente
+  if (mensajesDirectosEnviados.size > 500) {
+    for (const [k, ts] of mensajesDirectosEnviados.entries()) {
+      if (ahora - ts > DEDUP_ENVIO_TTL_MS) mensajesDirectosEnviados.delete(k);
+    }
+  }
+
+  // Garantizar que nunca se envíe el mismo mensaje repetido al mismo número dentro de la ventana de deduplicación
+  const enviadoPrevioTs = mensajesDirectosEnviados.get(claveDedup);
+  if (enviadoPrevioTs && ahora - enviadoPrevioTs < DEDUP_ENVIO_TTL_MS) {
+    reintentosEnvioEnCurso.delete(claveDedup);
+    console.log(`⏭️ [WHATSAPP] Mensaje idéntico ya entregado recientemente a ${cleanTo}, se omite duplicado.`);
+    return true;
+  }
+
+  // Si ya hay una cadena de reintentos programada para este mismo mensaje, no duplicar envíos paralelos
+  if (_intento === 0 && reintentosEnvioEnCurso.has(claveDedup)) {
+    console.log(`⏭️ [WHATSAPP] Reintento ya programado para este mensaje a ${cleanTo}, se omite duplicado.`);
+    return false;
+  }
+
   const enviado = await BaileysService.enviarMensajeDirecto(cleanTo, message);
   if (enviado) {
+    mensajesDirectosEnviados.set(claveDedup, Date.now());
+    reintentosEnvioEnCurso.delete(claveDedup);
     console.log(`✅ [WHATSAPP BAILEYS ENVIADO a ${cleanTo}]`);
     addDebugLog('SEND_SUCCESS', { to: cleanTo, provider: 'baileys' });
   } else {
-    console.warn(`⚠️ [WHATSAPP BAILEYS NO ENVIADO a ${cleanTo}]: No conectado o número en lista de exclusión`);
-    addDebugLog('SEND_ERROR', { to: cleanTo, provider: 'baileys', motivo: 'No conectado o silenciado por exclusión' });
+    console.warn(`⚠️ [WHATSAPP BAILEYS NO ENVIADO a ${cleanTo}]: No conectado, sin WhatsApp o número en lista de exclusión`);
+    addDebugLog('SEND_ERROR', { to: cleanTo, provider: 'baileys', motivo: 'No conectado, sin WhatsApp o silenciado por exclusión' });
+
+    const falloPermanente =
+      BaileysService.esFalloPermanenteEnvio(cleanTo) ||
+      (await BotExclusionsService.esNumeroExcluido(cleanTo));
+
+    // Reintentos automáticos solo para fallos temporales (reconexión), garantizando envío único
+    if (_intento < 3 && !falloPermanente && !mensajesDirectosEnviados.has(claveDedup)) {
+      const esperas = [60_000, 180_000, 480_000];
+      const espera = esperas[_intento];
+      reintentosEnvioEnCurso.add(claveDedup);
+      console.log(`🔁 [WHATSAPP] Reintento ${_intento + 1}/3 para ${cleanTo} en ${espera / 60000} min`);
+      setTimeout(() => {
+        enviarMensajeWhatsApp(to, message, _customToken, _customPhoneId, _intento + 1).catch(() => {
+          reintentosEnvioEnCurso.delete(claveDedup);
+        });
+      }, espera);
+    } else {
+      reintentosEnvioEnCurso.delete(claveDedup);
+    }
   }
   return enviado;
 }
@@ -699,6 +780,8 @@ app.post('/api/bot/simulate', requireAdminAuth, testLimiter, async (req: Request
       respuesta_bot: typeof respuesta === 'string' ? respuesta : respuesta.texto,
       interactive: typeof respuesta === 'object' ? respuesta.interactive : undefined,
       urlRedirect: typeof respuesta === 'object' ? respuesta.urlRedirect : undefined,
+      pausarBot: typeof respuesta === 'object' ? respuesta.pausarBot : undefined,
+      esDerivacionAsesor: typeof respuesta === 'object' ? respuesta.esDerivacionAsesor : undefined,
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -746,6 +829,7 @@ app.patch('/api/complejos/:id', requireAdminAuth, async (req: Request, res: Resp
     if (error) throw error;
     spaBootstrapCache = null;
     spaConfigCache = null;
+    BookingService.invalidarCacheComplejos();
     res.json(sanitizarComplejoPublico(data));
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -858,6 +942,7 @@ app.patch('/api/spa/config', requireAdminAuth, async (req: Request, res: Respons
     // Invalidar caché en memoria tras guardar cambios
     spaBootstrapCache = null;
     spaConfigCache = null;
+    BookingService.invalidarCacheComplejos();
 
     const porcResult = Number(data.porcentaje_anticipo_minimo) || 0;
     const finalMontoFijo = getMontoAnticipoFijo(data);
@@ -1117,7 +1202,13 @@ app.get('/api/reservas', requireStaffAuth, async (req: Request, res: Response) =
   const { data, error } = await query;
   if (error) return res.status(500).json({ error: error.message });
   const hidratadas = (data || [])
-    .map(hidratarHorarioRealReserva)
+    .map((r: any) => {
+      const hid = hidratarHorarioRealReserva(r);
+      return {
+        ...hid,
+        canchas: hid.canchas ? enriquecerCancha(hid.canchas) : hid.canchas,
+      };
+    })
     .sort((a, b) => new Date(a.fecha_inicio).getTime() - new Date(b.fecha_inicio).getTime());
   res.json(hidratadas);
 });
@@ -1465,6 +1556,9 @@ app.get('/api/reservas/:id', async (req: Request, res: Response) => {
     const matchSvc = (reserva.notas || '').match(/Servicio:\s*([^|[\n]+)/i);
     const servicioNombre = matchSvc && matchSvc[1] ? matchSvc[1].trim() : undefined;
 
+    const telCrudo = reserva.clientes?.telefono_wa;
+    const lidDetectado = extraerDigitosLid(telCrudo);
+
     res.json({
       id: reserva.id,
       cancha_id: reserva.cancha_id,
@@ -1475,8 +1569,14 @@ app.get('/api/reservas/:id', async (req: Request, res: Response) => {
       valor_anticipo_requerido: reserva.valor_anticipo_requerido,
       servicio_nombre: servicioNombre,
       abono_previo: abonoPrevio,
-      canchas: reserva.canchas ? { id: reserva.canchas.id, nombre: reserva.canchas.nombre } : null,
-      clientes: reserva.clientes ? { nombre: reserva.clientes.nombre, telefono_wa: reserva.clientes.telefono_wa } : null,
+      whatsapp_lid: lidDetectado || undefined,
+      canchas: reserva.canchas ? { id: reserva.canchas.id, nombre: obtenerNombreRealManicurista(reserva.canchas) } : null,
+      clientes: reserva.clientes
+        ? {
+            nombre: reserva.clientes.nombre,
+            telefono_wa: telCrudo && !esIdentificadorLid(telCrudo) ? telCrudo : '',
+          }
+        : null,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -1562,23 +1662,16 @@ app.patch('/api/reservas/:id/aprobar-anticipo', requireAdminAuth, async (req: Re
         day: 'numeric',
         timeZone: 'America/Bogota',
       });
-      const horaInicio = new Date(reservaHidratada.fecha_inicio).toLocaleTimeString('es-CO', {
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZone: 'America/Bogota',
-      });
-      const horaFin = new Date(reservaHidratada.fecha_fin).toLocaleTimeString('es-CO', {
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZone: 'America/Bogota',
-      });
+      const horaInicio = formatearFechaHora12h(reservaHidratada.fecha_inicio);
+      const horaFin = formatearFechaHora12h(reservaHidratada.fecha_fin);
 
       const saldoPendiente = (Number(reserva.valor_total) - Number(reserva.valor_anticipo_requerido)).toLocaleString('es-CO');
+      const nombreEspecialista = obtenerNombreRealManicurista(cancha, 'Especialista');
 
       const mensajeConfirmacion =
         `🌸✨ *¡ANTICIPO APROBADO CON ÉXITO!* ✨🌸\n\n` +
         `Hola *${cliente.nombre || 'Reina'}*, tu comprobante de pago ha sido verificado y aprobado por la administración de *${complejo?.nombre || 'JL Mímate Nails Spa'}*.\n\n` +
-        `💅 Especialista: *${cancha.nombre}*\n` +
+        `💅 Especialista: *${nombreEspecialista}*\n` +
         `📅 Fecha: *${fechaFmt}*\n` +
         `⏰ Horario: *${horaInicio} a ${horaFin}*\n` +
         `💵 Saldo a pagar en el spa: *$${saldoPendiente}*\n\n` +
@@ -1639,10 +1732,11 @@ app.patch('/api/reservas/:id/rechazar-anticipo', requireAdminAuth, async (req: R
     const complejo = cancha?.complejos as any;
 
     if (cliente?.telefono_wa) {
+      const nombreEspecialista = obtenerNombreRealManicurista(cancha, 'nuestra especialista');
       const mensajeRechazo =
         `❌ *Comprobante no aprobado:*\n\n` +
         `Hola *${cliente.nombre || 'Reina'}*, la administración de *${complejo?.nombre || 'JL Mímate Nails'}* no pudo validar tu comprobante de pago (${motivo || 'pago no recibido en la cuenta bancaria'}).\n\n` +
-        `El turno con *${cancha.nombre}* ha sido liberado. Si consideras que se trata de un error, por favor comunícate directamente con nosotras. 💕`;
+        `El turno con *${nombreEspecialista}* ha sido liberado. Si consideras que se trata de un error, por favor comunícate directamente con nosotras. 💕`;
 
       await enviarMensajeWhatsApp(
         cliente.telefono_wa,
@@ -2235,6 +2329,41 @@ app.get('/api/spa/slots', async (req: Request, res: Response) => {
   }
 });
 
+// Consultar únicamente el nombre guardado por teléfono para autorrellenar el formulario web sin duplicar clientas
+app.get('/api/spa/cliente-por-telefono', phoneLookupLimiter, async (req: Request, res: Response) => {
+  const rawTel = String(req.query.telefono || '');
+  const digits = rawTel.replace(/\D/g, '');
+  if (!digits || esIdentificadorLid(rawTel) || digits.length < 10 || digits.length > 13) {
+    return res.json({ encontrado: false });
+  }
+
+  try {
+    const cleanPhone = digits.length === 10 && digits.startsWith('3') ? `57${digits}` : digits;
+    const sinPais = cleanPhone.replace(/^57/, '');
+    const { data, error } = await supabase
+      .from('clientes')
+      .select('nombre, telefono_wa, creado_en')
+      .or(`telefono_wa.eq.${cleanPhone},telefono_wa.eq.${sinPais}`)
+      .order('creado_en', { ascending: true })
+      .limit(5);
+
+    if (error) return res.status(500).json({ error: error.message });
+
+    const genericos = new Set(['usuario whatsapp', 'cliente', 'clienta']);
+    const encontrado = (data || []).find((c) => {
+      const nom = String(c.nombre || '').trim();
+      return Boolean(nom && !genericos.has(nom.toLowerCase()));
+    });
+
+    if (encontrado?.nombre) {
+      return res.json({ encontrado: true, nombre: String(encontrado.nombre).trim() });
+    }
+    return res.json({ encontrado: false });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // Confirmar reserva web (100% directa o con anticipo según fecha/config) con Voucher y prevención de duplicados
 app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response) => {
   let {
@@ -2248,7 +2377,8 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
     cliente_telefono,
     reagendar_reserva_id,
     origen,
-    agendado_por
+    agendado_por,
+    whatsapp_lid
   } = req.body;
 
   // Sanitización y normalización defensiva contra XSS y desbordamientos
@@ -2256,10 +2386,18 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
   servicio_nombre = sanitizeInput(servicio_nombre, 250);
   fecha = sanitizeInput(fecha, 10);
   hora = sanitizeInput(hora, 5);
-  cliente_telefono = String(cliente_telefono || '').replace(/\D/g, '').slice(0, 15);
+  const rawTelBody = String(cliente_telefono || '');
+  cliente_telefono = rawTelBody.replace(/\D/g, '').slice(0, 15);
+  const cleanLid = extraerDigitosLid(whatsapp_lid);
 
   if (!fecha || !hora || !cliente_telefono || !cliente_nombre) {
     return res.status(400).json({ error: 'Faltan datos requeridos (fecha, hora, nombre, teléfono)' });
+  }
+
+  if (esIdentificadorLid(rawTelBody) || cliente_telefono.length < 10 || cliente_telefono.length > 13) {
+    return res.status(400).json({
+      error: 'Por favor ingresa un número real de celular de WhatsApp (10 dígitos, ej. 300 123 4567).',
+    });
   }
 
   if (!esFormatoFechaValido(fecha)) {
@@ -2450,7 +2588,7 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
       cleanPhone = `57${cleanPhone}`;
     }
 
-    const cliente = await BookingService.getOrCreateCliente(cleanPhone, cliente_nombre.trim());
+    const cliente = await BookingService.getOrCreateCliente(cleanPhone, cliente_nombre.trim(), cleanLid || undefined);
 
     // Determinar si el spa exige abono/anticipo para reservar (o si la cita es en diciembre, donde SIEMPRE se exige abono)
     const exigeAnticipo = requiereAnticipoParaFecha(complejo, fecha);
@@ -2633,17 +2771,9 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
       year: 'numeric',
     });
 
-    const horaInicioFmt = dInicio.toLocaleTimeString('es-CO', {
-      hour: 'numeric',
-      minute: '2-digit',
-      timeZone: 'America/Bogota',
-    });
+    const horaInicioFmt = formatearFechaHora12h(dInicio);
 
-    const horaFinFmt = dFin.toLocaleTimeString('es-CO', {
-      hour: 'numeric',
-      minute: '2-digit',
-      timeZone: 'America/Bogota',
-    });
+    const horaFinFmt = formatearFechaHora12h(dFin);
 
     // Formulación del comprobante oficial / voucher de WhatsApp
     let voucherWhatsApp = '';
@@ -2756,15 +2886,23 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
         `¡Nos vemos pronto para consentirte reina! 💕🌸`;
     }
 
+    // Enviar confirmación / solicitud de abono sin bloquear el HTTP response (evita timeouts en Vercel -> fallback sin WhatsApp).
+    // Esperamos hasta 3.5 s para reportar resultado inmediato; si tarda o está reconectando, sigue en segundo plano con reintentos deduplicados.
     let waEnviado = false;
     try {
-      await enviarMensajeWhatsApp(
+      const envioPromise = enviarMensajeWhatsApp(
         cleanPhone,
         voucherWhatsApp,
         complejo?.whatsapp_token,
         complejo?.whatsapp_phone_number_id
-      );
-      waEnviado = true;
+      ).catch((e: any) => {
+        console.warn('No se pudo enviar WhatsApp inmediato:', e?.message || e);
+        return false;
+      });
+      waEnviado = await Promise.race([
+        envioPromise,
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3500)),
+      ]);
     } catch (e: any) {
       console.warn('No se pudo enviar WhatsApp inmediato:', e.message);
     }
@@ -2868,13 +3006,18 @@ app.use((err: any, req: Request, res: Response, _next: any) => {
 });
 
 // Iniciar Servidor
-app.listen(PORT, async () => {
+const server = app.listen(PORT, async () => {
   console.log(`🚀 Servidor ejecutándose en http://localhost:${PORT}`);
   console.log(`📲 Vinculación de WhatsApp (QR) disponible en: http://localhost:${PORT}/qr`);
   console.log(`💬 Simulador del Bot listo en: POST http://localhost:${PORT}/api/bot/simulate`);
   console.log(`⏰ Cron Recordatorios listo en: POST http://localhost:${PORT}/api/cron/recordatorios`);
 
   await sincronizarPreciosCitasDiciembre();
+
+  // Breve margen en Render durante rolling deploys para evitar colisión inmediata con el contenedor saliente
+  if (process.env.RENDER) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
 
   // Inicializar Baileys como proveedor único y exclusivo de WhatsApp
   try {
@@ -2898,6 +3041,19 @@ app.listen(PORT, async () => {
     fetch('https://mimate-nails-api.onrender.com/api/baileys/diagnostico').catch(() => {});
   }, 4 * 60 * 1000);
 });
+
+// Apagado limpio durante deploys/reinicios de Render para soltar la sesión sin generar choques 440
+const apagarLimpiamente = async (senal: string) => {
+  console.log(`🛑 Señal ${senal} recibida. Cerrando WebSocket de WhatsApp limpiamente sin reconectar...`);
+  try {
+    await BaileysService.detenerPorApagado();
+  } catch {}
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+};
+
+process.once('SIGTERM', () => void apagarLimpiamente('SIGTERM'));
+process.once('SIGINT', () => void apagarLimpiamente('SIGINT'));
 
 // Manejo seguro de excepciones no controladas para evitar caídas del proceso
 process.on('unhandledRejection', (reason) => {

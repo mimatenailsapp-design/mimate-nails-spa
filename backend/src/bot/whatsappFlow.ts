@@ -1,6 +1,6 @@
-import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio } from '../services/bookingService.js';
+import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, enriquecerCancha, esIdentificadorLid, extraerDigitosLid, obtenerNombreRealManicurista, formatearHora12h, formatearFechaHora12h } from '../services/bookingService.js';
 import { ReceiptVerificationService } from '../services/receiptVerificationService.js';
-import { AIReceptionistService } from '../services/aiReceptionistService.js';
+import { AIReceptionistService, CitaActivaResumen, ContextoClientaCitas } from '../services/aiReceptionistService.js';
 import { NLUIntentService } from '../services/nluIntentService.js';
 import { supabase } from '../config/supabase.js';
 
@@ -46,10 +46,12 @@ export interface BotResponse {
   texto: string;
   interactive?: BotInteractiveMessage | BotCtaUrlMessage;
   urlRedirect?: string;
+  pausarBot?: boolean;
+  esDerivacionAsesor?: boolean;
 }
 
 interface UserSession {
-  paso: 'INICIO' | 'SELECCION_CANCHA' | 'SELECCION_FECHA' | 'SELECCION_HORA' | 'CONFIRMACION' | 'ESPERA_PAGO' | 'PEDIDO_ESPERA_DIRECCION';
+  paso: 'INICIO' | 'ATENDIENDO' | 'SELECCION_CANCHA' | 'SELECCION_FECHA' | 'SELECCION_HORA' | 'CONFIRMACION' | 'ESPERA_PAGO' | 'PEDIDO_ESPERA_DIRECCION';
   complejoId?: string;
   canchasDisponibles?: Cancha[];
   canchaSeleccionada?: Cancha;
@@ -60,6 +62,7 @@ interface UserSession {
   nombreCliente?: string;
   ultimoMensaje: number;
   linkEnviado?: boolean;
+  linkEnviadoAt?: number;
   pedidoInfo?: {
     detalle: string;
     total: number;
@@ -90,6 +93,143 @@ function hidratarHorarioRealWa<T extends { fecha_inicio?: string; fecha_fin?: st
 
 export class WhatsAppFlow {
   /**
+   * Construye enlaces a la agenda web separando ?lid= de ?tel= para nunca prellenar un LID como celular real.
+   */
+  private static construirUrlAgendaSpa(
+    baseUrl: string,
+    opts: { telefono?: string; nombre?: string; reagendarId?: string }
+  ): string {
+    const cleanBase = baseUrl.replace(/\/+$/, '');
+    const queryParams = new URLSearchParams();
+    if (opts.reagendarId) queryParams.set('reagendar', opts.reagendarId);
+    const rawTel = String(opts.telefono || '').replace(/\D/g, '');
+    if (rawTel) {
+      if (esIdentificadorLid(opts.telefono) || rawTel.length >= 14) {
+        queryParams.set('lid', rawTel);
+      } else if (rawTel.length >= 10) {
+        queryParams.set('tel', rawTel);
+      }
+    }
+    if (opts.nombre) queryParams.set('nombre', opts.nombre);
+    const qs = queryParams.toString();
+    return `${cleanBase}${opts.reagendarId ? '/' : ''}${qs ? `?${qs}` : ''}`;
+  }
+
+  /**
+   * Consulta en tiempo real si la clienta ya tiene citas próximas activas en Supabase
+   * para responder de forma contextual en lugar de enviar el saludo genérico con link.
+   */
+  private static async obtenerContextoClientaActiva(telefono: string): Promise<ContextoClientaCitas | undefined> {
+    try {
+      const digits = String(telefono || '').replace(/\D/g, '');
+      if (digits.length < 7) return undefined;
+      const esLid = esIdentificadorLid(telefono) || digits.length >= 14;
+      const conPais = !esLid && digits.length === 10 && digits.startsWith('3') ? `57${digits}` : digits;
+      const sinPais = !esLid && conPais.startsWith('57') && conPais.length === 12 ? conPais.slice(2) : digits;
+
+      const { data: clientes } = await supabase
+        .from('clientes')
+        .select('id, nombre, telefono_wa')
+        .or(
+          esLid
+            ? `email.eq.lid:${digits},telefono_wa.eq.${digits}`
+            : `telefono_wa.eq.${conPais},telefono_wa.eq.${sinPais}`
+        );
+
+      if (!clientes || clientes.length === 0) return undefined;
+
+      const clienteIds = clientes.map((c) => c.id);
+      const nombreCliente = clientes.find((c) => c.nombre?.trim())?.nombre?.trim();
+      const telRealEncontrado = clientes.find(
+        (c) => c.telefono_wa && !esIdentificadorLid(c.telefono_wa)
+      )?.telefono_wa;
+      const telefonoContexto = telRealEncontrado
+        ? String(telRealEncontrado).replace(/\D/g, '')
+        : conPais;
+
+      // Incluir citas desde hace 2 horas hacia adelante (cubre clientas llegando tarde o justo a su turno)
+      const desdeIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      const { data: reservas } = await supabase
+        .from('reservas')
+        .select('id, fecha_inicio, fecha_fin, estado, valor_total, valor_anticipo_requerido, notas, canchas(id, nombre)')
+        .in('cliente_id', clienteIds)
+        .in('estado', ['confirmada', 'pendiente_pago'])
+        .gte('fecha_inicio', desdeIso)
+        .order('fecha_inicio', { ascending: true })
+        .limit(5);
+
+      if (!reservas || reservas.length === 0) {
+        return { nombre: nombreCliente, telefonoLimpio: telefonoContexto, citasActivas: [] };
+      }
+
+      const hoyCol = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+      const citasActivas: CitaActivaResumen[] = reservas.map((rRaw: any) => {
+        const r = hidratarHorarioRealWa(rRaw);
+        const notasStr = String(r.notas || '');
+        const dIni = new Date(r.fecha_inicio);
+        const dFin = new Date(r.fecha_fin || dIni.getTime() + 60 * 60 * 1000);
+
+        const fechaLegible = dIni.toLocaleDateString('es-CO', {
+          weekday: 'long',
+          day: 'numeric',
+          month: 'long',
+          timeZone: 'America/Bogota',
+        });
+        const horaInicio = formatearFechaHora12h(dIni);
+        const horaFin = formatearFechaHora12h(dFin);
+        const fechaCol = dIni.toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+        const matchServ = notasStr.match(/Servicio:\s*([^|[\n]+)/i);
+        const servicio = matchServ?.[1]?.trim() || 'Servicio de uñas';
+        const canchaEnr = r.canchas ? enriquecerCancha(r.canchas) : null;
+        const especialista = canchaEnr?.nombre || r.canchas?.nombre || 'Especialista del spa';
+
+        return {
+          id: r.id,
+          fechaLegible,
+          horaInicio,
+          horaFin,
+          servicio,
+          especialista,
+          estado: r.estado === 'pendiente_pago' ? 'pendiente_pago' : 'confirmada',
+          valorTotal: Number(r.valor_total || 0),
+          anticipoRequerido: Number(r.valor_anticipo_requerido || 0),
+          esHoy: fechaCol === hoyCol,
+        };
+      });
+
+      return {
+        nombre: nombreCliente,
+        telefonoLimpio: telefonoContexto,
+        citasActivas,
+      };
+    } catch (e) {
+      console.warn('[WhatsAppFlow] Error consultando contexto de citas activas:', e);
+      return undefined;
+    }
+  }
+
+  /**
+   * Formatea un resumen legible de las citas activas de la clienta
+   */
+  private static formatearResumenCitasActivas(citas: CitaActivaResumen[]): string {
+    return citas
+      .slice(0, 3)
+      .map((c) => {
+        const estadoTxt =
+          c.estado === 'confirmada'
+            ? '✅ Confirmada'
+            : `⏳ Pendiente de abono ($${c.anticipoRequerido.toLocaleString('es-CO')})`;
+        return (
+          `📅 *${c.fechaLegible}* (${c.horaInicio} - ${c.horaFin})\n` +
+          `💅 Servicio: *${c.servicio}*\n` +
+          `👩‍🎨 Especialista: *${c.especialista}*\n` +
+          `📌 Estado: ${estadoTxt}`
+        );
+      })
+      .join('\n\n');
+  }
+
+  /**
    * Procesa el mensaje identificando a qué complejo deportivo pertenece
    * y genera respuestas interactivas de menú desplegable para WhatsApp
    */
@@ -109,7 +249,7 @@ export class WhatsAppFlow {
       // Obtener complejo asignado
       const complejo = complejoDirecto || (await BookingService.getComplejos())[0];
 
-      if (!session || ahora - session.ultimoMensaje > 30 * 60 * 1000 || session.complejoId !== complejo.id) {
+      if (!session || ahora - session.ultimoMensaje > 4 * 60 * 60 * 1000 || session.complejoId !== complejo.id) {
         session = { paso: 'INICIO', complejoId: complejo.id, ultimoMensaje: ahora };
         sesiones.set(telefono, session);
       }
@@ -125,11 +265,7 @@ export class WhatsAppFlow {
         const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
         if (esSpa) {
           const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
-          const cleanTel = telefono.replace(/\D/g, '');
-          const queryParams = new URLSearchParams();
-          if (cleanTel) queryParams.set('tel', cleanTel);
-          if (nombrePush) queryParams.set('nombre', nombrePush);
-          const urlAgenda = `${baseUrl}${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+          const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono, nombre: nombrePush });
 
           const textoReinicio =
             `🔄 *Conversación reiniciada con éxito* 🌸\n\n` +
@@ -160,6 +296,23 @@ export class WhatsAppFlow {
         };
       }
 
+      // 0. INTERCEPTACIÓN PRIORITARIA: Quejas, inconsistencias, problemas, reclamos o solicitud directa de asesor
+      // Procede de inmediato al flujo de asesor sin pedirle escribir *ASESOR* ni enviarla al flujo de agenda/pago
+      if (texto && texto.trim().length > 0 && AIReceptionistService.esDerivacionInmediataAsesor(texto)) {
+        const esQueja = AIReceptionistService.esQuejaOInconsistencia(texto);
+        session.paso = 'ATENDIENDO';
+        session.linkEnviado = true;
+        const derivacion = AIReceptionistService.generarRespuestaDerivacionHumana(complejo, {
+          esQuejaOInconsistencia: esQueja,
+          nombreClienta: nombrePush,
+        });
+        return {
+          texto: derivacion.respuestaTexto || '👩‍💼 Enseguida nuestra encargada te atenderá personalmente por aquí.',
+          pausarBot: true,
+          esDerivacionAsesor: true,
+        };
+      }
+
       // Detección de respuesta al menú de recordatorio (Confirmar, Cancelar o Reagendar)
       const resRecordatorio = await this.manejarRespuestaRecordatorio(telefono, texto, input, complejo, session);
       if (resRecordatorio) {
@@ -178,7 +331,342 @@ export class WhatsAppFlow {
         }
       }
 
-      // 2. Detección de saludos puros o solicitud explícita del link de agenda
+      const inputNormalizado = input.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+
+      // ==============================================================================
+      // FLUJO INTELIGENTE ANTI-BUCLE Y CONTEXTUAL PARA JL MÍMATE NAILS SPA
+      // ==============================================================================
+      if (esSpa && !mediaId && !directImageBuffer) {
+        // Consultar si la clienta ya tiene citas próximas activas en Supabase
+        const contextoClienta = await this.obtenerContextoClientaActiva(telefono);
+        const tieneCitasActivas = Boolean(contextoClienta && contextoClienta.citasActivas.length > 0);
+        const nombreClientaSaludo = contextoClienta?.nombre || nombrePush;
+
+        // A. Agradecimientos, confirmaciones cortas o cortesías (CERO repetición de link)
+        const cortesiasAgradecimiento = [
+          'gracias',
+          'muchas gracias',
+          'muchisimas gracias',
+          'mil gracias',
+          'gracias hermosa',
+          'gracias reina',
+          'gracias nena',
+          'gracias bonita',
+          'muy amable',
+          'ok gracias',
+          'listo gracias',
+          'vale gracias',
+          'dale gracias',
+        ];
+        const cortesiasConfirmacion = [
+          'ok',
+          'oka',
+          'okey',
+          'okay',
+          'oki',
+          'okis',
+          'listo',
+          'lista',
+          'vale',
+          'dale',
+          'perfecto',
+          'bueno',
+          'super',
+          'genial',
+          'excelente',
+          'ya miro',
+          'ya voy a mirar',
+          'ya vi',
+          'ya voy a entrar',
+          'ya voy a agendar',
+          'ya entro',
+          'ya estoy mirando',
+          'ya lo abro',
+        ];
+
+        const esAgradecimiento = cortesiasAgradecimiento.some(
+          (c) => inputNormalizado === c || inputNormalizado.startsWith(c + ' ') || inputNormalizado.endsWith(' ' + c)
+        );
+        const esConfirmacionCorta = cortesiasConfirmacion.some(
+          (c) => inputNormalizado === c || inputNormalizado.startsWith(c + ' ') || inputNormalizado.endsWith(' ' + c)
+        );
+
+        if (esAgradecimiento || esConfirmacionCorta) {
+          session.paso = 'ATENDIENDO';
+          if (tieneCitasActivas) session.linkEnviado = true;
+          if (esAgradecimiento) {
+            return {
+              texto: `🌸 ¡Con muchísimo gusto, mi reina! 💕💅 Aquí estamos super atentas si tienes cualquier duda o necesitas ayuda con tu cita.`,
+            };
+          } else {
+            return {
+              texto: `🌸 ¡Dale hermosa! 💕 Si necesitas ayuda con tu cita o cualquier servicio, por aquí estamos para colaborarte.`,
+            };
+          }
+        }
+
+        // B. MANEJO CONTEXTUAL CUANDO LA CLIENTA YA TIENE CITA(S) ACTIVA(S)
+        // Nunca responder con saludo genérico + link de agenda si ya tiene cita; analizar su intención y contexto real.
+        if (tieneCitasActivas && contextoClienta) {
+          session.linkEnviado = true;
+          session.paso = 'ATENDIENDO';
+          const proxima = contextoClienta.citasActivas[0];
+          const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
+          const linkReagendar = this.construirUrlAgendaSpa(baseUrl, {
+            reagendarId: proxima.id,
+            telefono: contextoClienta.telefonoLimpio,
+          });
+
+          // B1. Solicitud explícita de link para agendar OTRA cita adicional
+          const pideLinkExplicito = [
+            'pasame el link',
+            'pasar el link',
+            'pasa el link',
+            'mandame el link',
+            'manda el link',
+            'enviame el link',
+            'envia el link',
+            'otro turno',
+            'otra cita',
+            'agendar otra',
+            'abrir agenda',
+            'ver agenda',
+          ].some((k) => inputNormalizado.includes(k)) || ['link', 'enlace', 'agenda', 'menu'].includes(inputNormalizado);
+
+          if (pideLinkExplicito) {
+            return await this.manejarReenvioLink(telefono, session, complejo, nombreClientaSaludo);
+          }
+
+          // B2. Aviso de llegada, retraso o en camino (notifica al equipo y silencia el bot para atención humana)
+          const esAvisoLlegadaORetraso = [
+            'voy tarde',
+            'llego tarde',
+            'llegare tarde',
+            'voy retrasad',
+            'me demoro',
+            'me atras',
+            'un poco tarde',
+            'minutos tarde',
+            'estoy llegando',
+            'ya voy llegando',
+            'voy llegando',
+            'ya llegue',
+            'estoy afuera',
+            'en camino',
+            'ya sali',
+          ].some((k) => inputNormalizado.includes(k));
+
+          if (esAvisoLlegadaORetraso) {
+            const saludo = nombreClientaSaludo ? ` ${nombreClientaSaludo}` : ' reina';
+            return {
+              texto:
+                `🌸 ¡Gracias por avisarnos,${saludo}! 💕 Ya tomamos nota para tu cita de *${proxima.servicio}* (${proxima.horaInicio}) con *${proxima.especialista}*.\n\n` +
+                `Le paso el mensaje a nuestra encargada por aquí mismo para coordinarte si hace falta 💅✨`,
+              pausarBot: true,
+            };
+          }
+
+          // B3. Intención de reagendar, cambiar horario/fecha o cancelar su cita activa
+          const esCambioOCancelacion = [
+            'reagendar',
+            'reprogramar',
+            'cambiar mi cita',
+            'cambiar la cita',
+            'cambiar de hora',
+            'cambiar de dia',
+            'mover mi cita',
+            'mover la cita',
+            'correr mi cita',
+            'cancelar mi cita',
+            'cancelar la cita',
+            'no puedo ir',
+            'no puedo asistir',
+            'no alcanzo',
+            'no voy a poder',
+          ].some((k) => inputNormalizado.includes(k));
+
+          if (esCambioOCancelacion) {
+            const saludo = nombreClientaSaludo ? ` ${nombreClientaSaludo}` : ' reina';
+            return {
+              texto:
+                `🌸 ¡Hola${saludo}! 💕 Veo tu próxima cita registrada:\n\n` +
+                `${this.formatearResumenCitasActivas([proxima])}\n\n` +
+                `🔄 *Si deseas cambiar fecha u hora*, puedes reagendarla directamente aquí (tu abono se transfiere automático):\n👉 ${linkReagendar}\n\n` +
+                `💬 Si prefieres cancelarla o necesitas ayuda especial con el cambio, escribe *ASESOR* y nuestra encargada te atiende personalmente.`,
+            };
+          }
+
+          // B4. Consulta sobre los detalles de su cita (hora, día, especialista, confirmación)
+          const esConsultaMiCita = [
+            'mi cita',
+            'mis citas',
+            'a que hora',
+            'que hora es',
+            'que hora tengo',
+            'que dia tengo',
+            'cuando es mi cita',
+            'cuando tengo cita',
+            'con quien tengo',
+            'recordar mi cita',
+            'tengo cita',
+            'si quede agendada',
+            'quede agendada',
+            'quedo agendada',
+          ].some((k) => inputNormalizado.includes(k));
+
+          if (esConsultaMiCita) {
+            const saludo = nombreClientaSaludo ? ` ${nombreClientaSaludo}` : ' reina';
+            const titulo =
+              contextoClienta.citasActivas.length > 1
+                ? `Aquí tienes tus próximas *${contextoClienta.citasActivas.length} citas* agendadas:`
+                : `Aquí tienes los detalles de tu próxima cita:`;
+            return {
+              texto:
+                `🌸 ¡Hola${saludo}! 💕 ${titulo}\n\n` +
+                `${this.formatearResumenCitasActivas(contextoClienta.citasActivas)}\n\n` +
+                `📍 *Dirección:* Pereira, Cuba (Calle 66 bis #26-57)\n` +
+                `💬 Si necesitas hacer algún cambio o tienes alguna duda, cuéntame por aquí o escribe *ASESOR*.`,
+            };
+          }
+
+          // B5. Saludo simple teniendo cita activa -> saludo personalizado con contexto (SIN mandar link genérico)
+          const esSaludoSimpleConCita = [
+            'hola',
+            'hola!',
+            'buenas',
+            'buen dia',
+            'buenos dias',
+            'buenas tardes',
+            'buenas noches',
+            'ola',
+            'hey',
+          ].some((s) => inputNormalizado === s || inputNormalizado === `${s}!`);
+
+          if (esSaludoSimpleConCita) {
+            const saludo = nombreClientaSaludo ? ` ${nombreClientaSaludo}` : ' reina';
+            const estadoCorto =
+              proxima.estado === 'confirmada'
+                ? 'confirmada'
+                : `pendiente de abono ($${proxima.anticipoRequerido.toLocaleString('es-CO')})`;
+            return {
+              texto:
+                `🌸 ¡Hola${saludo}! 💕 Qué gusto saludarte. Veo que tienes tu cita de *${proxima.servicio}* (${estadoCorto}) el *${proxima.fechaLegible}* a las *${proxima.horaInicio}* con *${proxima.especialista}*.\n\n` +
+                `¿En qué te podemos colaborar hoy? (dudas sobre tu cita, cambios, servicios o hablar con una encargada) 💅✨`,
+            };
+          }
+
+          // B6. Cualquier otra pregunta o mensaje libre -> IA con contexto real de sus citas (sin repetir bienvenida ni link)
+          const consultaContextual = await AIReceptionistService.responderConsulta(
+            texto,
+            complejo,
+            true,
+            true,
+            contextoClienta
+          );
+          if (consultaContextual.esPreguntaOAtencion && consultaContextual.respuestaTexto) {
+            return {
+              texto: consultaContextual.respuestaTexto,
+              pausarBot: Boolean(consultaContextual.esSolicitudHumano),
+              esDerivacionAsesor: Boolean(consultaContextual.esSolicitudHumano),
+            };
+          }
+        }
+
+        // C. Solicitud explícita de link / reabrir agenda / problemas para abrir (clientas sin cita activa)
+        const palabrasLink = [
+          'link',
+          'el link',
+          'enlace',
+          'el enlace',
+          'pasame el link',
+          'pasar el link',
+          'pasa el link',
+          'mandame el link',
+          'manda el link',
+          'enviame el link',
+          'envia el link',
+          'no me abre',
+          'no abre',
+          'no puedo entrar',
+          'abrir agenda',
+          'ver agenda',
+          'donde agendo',
+          'donde puedo agendar',
+          'agenda',
+          'la pagina',
+          'pagina',
+          'web',
+          'agendar',
+          'agendame',
+        ];
+        const esSolicitudExplicitaLink =
+          input === 'menu' ||
+          input === 'inicio' ||
+          input === 'cancelar' ||
+          palabrasLink.some((k) => inputNormalizado === k || inputNormalizado.includes(k));
+
+        if (esSolicitudExplicitaLink) {
+          if (session.linkEnviado) {
+            return await this.manejarReenvioLink(telefono, session, complejo, nombrePush);
+          } else {
+            return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
+          }
+        }
+
+        // D. Saludo cuando el link YA fue enviado previamente (No repetir bienvenida ni link)
+        const esSaludoSimple = [
+          'hola',
+          'hola!',
+          'buenas',
+          'buen dia',
+          'buenos dias',
+          'buenas tardes',
+          'buenas noches',
+          'ola',
+          'hey',
+        ].some((s) => inputNormalizado === s || inputNormalizado.startsWith(s + ' '));
+
+        if (session.linkEnviado && esSaludoSimple) {
+          session.paso = 'ATENDIENDO';
+          const saludoNombre = nombrePush ? ` ${nombrePush}` : ' reina';
+          return {
+            texto: `🌸 ¡Hola de nuevo${saludoNombre}! 💕 ¿En qué te podemos consentir o colaborar hoy? Cuéntanos si tienes alguna duda sobre nuestros servicios o si necesitas ayuda con tu cita.`,
+          };
+        }
+
+        // E. Preguntas en lenguaje natural (servicios, precios, ubicación, horarios, dudas, etc.)
+        const tienePreguntaNatural =
+          AIReceptionistService.esSolicitudHumano(input) ||
+          AIReceptionistService.esPreguntaFrecuente(input);
+
+        if (session.linkEnviado || tienePreguntaNatural) {
+          const consulta = await AIReceptionistService.responderConsulta(
+            texto,
+            complejo,
+            true,
+            Boolean(session.linkEnviado),
+            contextoClienta
+          );
+          if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
+            session.linkEnviado = true;
+            session.paso = 'ATENDIENDO';
+            return {
+              texto: consulta.respuestaTexto,
+              pausarBot: Boolean(consulta.esSolicitudHumano),
+              esDerivacionAsesor: Boolean(consulta.esSolicitudHumano),
+            };
+          }
+        }
+
+        // F. Primer mensaje de bienvenida para Spa (solo para clientas nuevas sin cita activa)
+        if (!session.linkEnviado) {
+          return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
+        }
+      }
+
+      // ==============================================================================
+      // FLUJO TRADICIONAL PARA OTROS NEGOCIOS
+      // ==============================================================================
       const esSaludoOLinkDirecto = [
         'hola',
         'hola!',
@@ -199,30 +687,6 @@ export class WhatsAppFlow {
         'citas',
       ].includes(input);
 
-      // Si es una pregunta en lenguaje natural (ej. "hola, cuánto valen las acrílicas?", "dónde están ubicados?", etc.)
-      const tienePreguntaNatural =
-        AIReceptionistService.esSolicitudHumano(input) ||
-        AIReceptionistService.esPreguntaFrecuente(input);
-
-      // Si el bot YA envió el link antes y el usuario escribe cualquier cosa en lenguaje natural (no solo un comando de reinicio/link),
-      // responderle de forma inteligente a su pregunta o mensaje
-      if (esSpa && !mediaId && !directImageBuffer && !esSaludoOLinkDirecto && (session.linkEnviado || tienePreguntaNatural)) {
-        const consulta = await AIReceptionistService.responderConsulta(texto, complejo, true);
-        if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
-          session.linkEnviado = true;
-          return { texto: consulta.respuestaTexto };
-        }
-      }
-
-      // Si aún no se había enviado el link pero el primer mensaje mismo ya es una pregunta específica (ej. "cuánto vale el semipermanente?")
-      if (!mediaId && !directImageBuffer && !esSaludoOLinkDirecto && tienePreguntaNatural) {
-        const consulta = await AIReceptionistService.responderConsulta(texto, complejo, true);
-        if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
-          session.linkEnviado = true;
-          return { texto: consulta.respuestaTexto };
-        }
-      }
-
       const esSoloSaludo =
         esSaludoOLinkDirecto ||
         input.startsWith('hola') ||
@@ -237,22 +701,20 @@ export class WhatsAppFlow {
         session.horariosDisponibles = undefined;
         session.reservaId = undefined;
 
-        // Para JL Mímate Nails Spa: responder de inmediato con bienvenida y botón para abrir la agenda
         if (esSpa && !mediaId && !directImageBuffer) {
           return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
         }
-      }
-
-      // Si es Spa y está en inicio (primer mensaje sin haber enviado el link aún), enviar la bienvenida con el link
-      if (esSpa && session.paso === 'INICIO' && !mediaId && !directImageBuffer) {
-        return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
       }
 
       // Detección inteligente de consultas libres (FAQ) y derivación a asesor humano para otros negocios
       if (!mediaId && (AIReceptionistService.esSolicitudHumano(input) || AIReceptionistService.esPreguntaFrecuente(input))) {
         const consulta = await AIReceptionistService.responderConsulta(texto, complejo);
         if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
-          return { texto: consulta.respuestaTexto };
+          return {
+            texto: consulta.respuestaTexto,
+            pausarBot: Boolean(consulta.esSolicitudHumano),
+            esDerivacionAsesor: Boolean(consulta.esSolicitudHumano),
+          };
         }
       }
 
@@ -288,6 +750,14 @@ export class WhatsAppFlow {
       // 4. FLUJO GUIADO DE RESERVAS Y CITAS
       switch (session.paso) {
         case 'INICIO':
+          return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
+
+        case 'ATENDIENDO':
+          if (esSpa) {
+            return {
+              texto: `🌸 ¡Hola reina! 💕 Cuéntanos qué servicio o consulta tienes, o escribe *AGENDA* si deseas abrir el calendario de citas para reservar.`,
+            };
+          }
           return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
 
         case 'SELECCION_CANCHA':
@@ -372,12 +842,14 @@ export class WhatsAppFlow {
           return await this.manejarSeleccionHora(idHora, session, telefono, complejo);
         } else {
           // El horario solicitado no está disponible
+          const nombreEsp = obtenerNombreRealManicurista(cancha);
+          const horaSolicitadaFmt = formatearHora12h(horaPrefix);
           const disponibles = horarios.filter((h) => h.disponible);
           if (disponibles.length === 0) {
             session.paso = 'SELECCION_FECHA';
             return {
               texto: `⚠️ *Horario no disponible*\n\n` +
-                `El turno de las *${horaPrefix}* para *${cancha.nombre}* el *${fecha}* ya se encuentra reservado.\n\n` +
+                `El turno de las *${horaSolicitadaFmt}* para *${nombreEsp}* el *${fecha}* ya se encuentra reservado.\n\n` +
                 `❌ Lamentablemente no quedan más turnos libres para esta fecha en este espacio.\n` +
                 `👉 Por favor escribe otra fecha (ej. *"mañana"*, *"el sábado"*) o escribe *MENU*.`,
             };
@@ -388,14 +860,14 @@ export class WhatsAppFlow {
             const precioFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(h.precio);
             return {
               id: `hora_${h.hora_inicio.slice(0, 5)}`,
-              title: `${h.hora_inicio.slice(0, 5)} a ${h.hora_fin.slice(0, 5)}`.slice(0, 24),
+              title: `${formatearHora12h(h.hora_inicio)} a ${formatearHora12h(h.hora_fin)}`.slice(0, 24),
               description: `${precioFmt} • Disponible hoy`.slice(0, 72),
             };
           });
 
           const textoRespuesta = `⚠️ *Horario ocupado*\n\n` +
-            `El turno de las *${horaPrefix}* para *${cancha.nombre}* el *${fecha}* ya fue reservado por otro usuario.\n\n` +
-            `✨ *¡Pero tenemos estos turnos disponibles para ti hoy en ${cancha.nombre}!*:\n` +
+            `El turno de las *${horaSolicitadaFmt}* para *${nombreEsp}* el *${fecha}* ya fue reservado por otro usuario.\n\n` +
+            `✨ *¡Pero tenemos estos turnos disponibles para ti hoy con ${nombreEsp}!*:\n` +
             `Por favor selecciona tu horario alternativo del menú desplegable a continuación:`;
 
           return {
@@ -441,13 +913,14 @@ export class WhatsAppFlow {
 
         if (canchasLibres.length > 1) {
           session.paso = 'SELECCION_CANCHA';
+          const horaLibreFmt = formatearHora12h(hora);
           const rows: InteractiveRow[] = canchasLibres.map((c) => ({
             id: `cancha_${c.id}`,
             title: c.nombre.slice(0, 24),
-            description: `Libre a las ${hora.slice(0, 5)} • $${c.precio_estandar.toLocaleString('es-CO')}`.slice(0, 72),
+            description: `Libre a las ${horaLibreFmt} • $${c.precio_estandar.toLocaleString('es-CO')}`.slice(0, 72),
           }));
 
-          const textoResp = `📅 Para el *${fecha}* a las *${hora.slice(0, 5)}* tenemos disponibles los siguientes espacios en *${complejo.nombre}*:\n\n` +
+          const textoResp = `📅 Para el *${fecha}* a las *${horaLibreFmt}* tenemos disponibles los siguientes espacios en *${complejo.nombre}*:\n\n` +
             `👉 Selecciona en cuál de ellos deseas tu reserva o cita:`;
 
           return {
@@ -526,14 +999,11 @@ export class WhatsAppFlow {
     const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
 
     if (esSpa) {
-      session.paso = 'INICIO';
+      session.paso = 'ATENDIENDO';
       session.linkEnviado = true;
+      session.linkEnviadoAt = Date.now();
       const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
-      const cleanTel = telefono.replace(/\D/g, '');
-      const queryParams = new URLSearchParams();
-      if (cleanTel) queryParams.set('tel', cleanTel);
-      if (nombrePush) queryParams.set('nombre', nombrePush);
-      const urlAgenda = `${baseUrl}${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+      const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono, nombre: nombrePush });
 
       const exigeAnticipo = (Number(complejo.porcentaje_anticipo_minimo) || 0) > 0;
       const montoFijo = getMontoAnticipoFijo(complejo);
@@ -602,6 +1072,47 @@ export class WhatsAppFlow {
               rows,
             },
           ],
+        },
+      },
+    };
+  }
+
+  /**
+   * Reenvía el enlace de agendamiento cuando la clienta lo pide explícitamente (link, agenda, no me abre, etc.)
+   */
+  private static async manejarReenvioLink(
+    telefono: string,
+    session: UserSession,
+    complejo: Complejo,
+    nombrePush?: string
+  ): Promise<BotResponse> {
+    session.paso = 'ATENDIENDO';
+    session.linkEnviado = true;
+    session.linkEnviadoAt = Date.now();
+    const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
+    const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono, nombre: nombrePush });
+
+    const saludoNombre = nombrePush ? ` ${nombrePush}` : '';
+    const textoReenvio =
+      `🌸 ¡Claro que sí${saludoNombre ? saludoNombre : ', reina'}! Aquí tienes nuevamente el enlace directo para agendar tu cita y elegir tu manicurista preferida:\n\n` +
+      `📅 *ABRIR AGENDA:*\n👉 ${urlAgenda}\n\n` +
+      `📍 Pereira, Cuba (Calle 66 bis #26-57)\n` +
+      `¡Te esperamos con amor para consentirte! 💕💅`;
+
+    return {
+      texto: textoReenvio,
+      urlRedirect: urlAgenda,
+      interactive: {
+        type: 'cta_url',
+        header: '🌸 JL Mímate Nails Spa',
+        body: textoReenvio,
+        footer: 'JL Mímate Nails',
+        action: {
+          name: 'cta_url',
+          parameters: {
+            display_text: 'Abrir Agenda',
+            url: urlAgenda,
+          },
         },
       },
     };
@@ -907,7 +1418,7 @@ export class WhatsAppFlow {
       const precioFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(h.precio);
       filas1Hora.push({
         id: `hora_${h.hora_inicio.slice(0, 5)}`,
-        title: `${h.hora_inicio.slice(0, 5)} a ${h.hora_fin.slice(0, 5)} (1h)`.slice(0, 24),
+        title: `${formatearHora12h(h.hora_inicio)}-${formatearHora12h(h.hora_fin)} (1h)`.slice(0, 24),
         description: `${precioFmt} • 60 min`.slice(0, 72),
       });
     }
@@ -921,7 +1432,7 @@ export class WhatsAppFlow {
         const precioTotalFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(precioTotal2h);
         filas2Horas.push({
           id: `hora2_${h1.hora_inicio.slice(0, 5)}`,
-          title: `${h1.hora_inicio.slice(0, 5)} a ${h2.hora_fin.slice(0, 5)} (2h)`.slice(0, 24),
+          title: `${formatearHora12h(h1.hora_inicio)}-${formatearHora12h(h2.hora_fin)} (2h)`.slice(0, 24),
           description: `${precioTotalFmt} • 120 min seguidos`.slice(0, 72),
         });
       }
@@ -1018,6 +1529,11 @@ export class WhatsAppFlow {
     session.horarioSeleccionado = horario;
 
     const cliente = await BookingService.getOrCreateCliente(telefono);
+    if (!cliente) {
+      return {
+        texto: '⚠️ No fue posible identificar un número telefónico válido para completar esta reserva.',
+      };
+    }
 
     const formatearTimestampIso = (fecha: string, hora: string): string => {
       const match = hora.match(/^(\d{1,2}):(\d{2})/);
@@ -1054,6 +1570,8 @@ export class WhatsAppFlow {
       });
 
       const totalFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(precioTotal);
+      const horaIniFmt = formatearHora12h(horaIniNorm);
+      const horaFinFmt = formatearHora12h(horaFinNorm);
 
       // CASO A: EL ESCENARIO NO EXIGE ABONO / ANTICIPO (CONFIRMACIÓN INMEDIATA)
       if (!exigeAnticipo) {
@@ -1061,14 +1579,15 @@ export class WhatsAppFlow {
         session.paso = 'INICIO';
 
         const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
+        const nombreEspecialistaConfirm = obtenerNombreRealManicurista(session.canchaSeleccionada);
 
         if (esSpa) {
           return {
             texto: `🌸✨ *¡CITA 100% CONFIRMADA EN JL MÍMATE NAILS!* ✨🌸\n\n` +
               `🏢 Spa: *${complejo.nombre}*\n` +
-              `💅 Manicurista: *${session.canchaSeleccionada!.nombre}*\n` +
+              `💅 Especialista: *${nombreEspecialistaConfirm}*\n` +
               `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-              `⏰ Horario: *${horaIniNorm} - ${horaFinNorm}*\n` +
+              `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
               `💰 Valor: *${totalFmt}*\n\n` +
               `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
               `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
@@ -1080,9 +1599,9 @@ export class WhatsAppFlow {
         return {
           texto: `🌸✨ *¡CITA 100% CONFIRMADA EN JL MÍMATE NAILS!* ✨🌸\n\n` +
             `🏢 Spa: *${complejo.nombre}*\n` +
-            `💅 Manicurista: *${session.canchaSeleccionada!.nombre}*\n` +
+            `💅 Especialista: *${nombreEspecialistaConfirm}*\n` +
             `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-            `⏰ Horario: *${horaIniNorm} - ${horaFinNorm}*\n` +
+            `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
             `💰 Valor: *${totalFmt}*\n\n` +
             `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
             `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
@@ -1101,9 +1620,9 @@ export class WhatsAppFlow {
       return {
         texto: `🔒 *¡Cita apartada temporalmente por 15 minutos!*\n\n` +
           `🏢 Spa: *${complejo.nombre}*\n` +
-          `💅 Manicurista: *${session.canchaSeleccionada!.nombre}*\n` +
+          `💅 Especialista: *${obtenerNombreRealManicurista(session.canchaSeleccionada)}*\n` +
           `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-          `⏰ Horario: *${horaIniNorm} - ${horaFinNorm}*\n` +
+          `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
           `💰 Total: *${totalFmt}*\n` +
           (Number(reserva.valor_anticipo_requerido) >= precioTotal
             ? `💵 Valor a transferir (100% del servicio): *${anticipoFmt}*\n` +
@@ -1287,9 +1806,9 @@ export class WhatsAppFlow {
             `• Destino: *${analisis.destinatario_detectado || complejo.nombre}*\n\n` +
             `🌸✨ *¡CITA 100% CONFIRMADA EN JL MÍMATE NAILS!* ✨🌸\n` +
             `🏢 Spa: *${complejo.nombre}*\n` +
-            `💅 Manicurista: *${session.canchaSeleccionada?.nombre}*\n` +
+            `💅 Especialista: *${obtenerNombreRealManicurista(session.canchaSeleccionada)}*\n` +
             `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-            `⏰ Horario: *${session.horarioSeleccionado?.hora_inicio.slice(0, 5)} - ${session.horarioSeleccionado?.hora_fin.slice(0, 5)}*\n\n` +
+            `⏰ Horario: *${formatearHora12h(session.horarioSeleccionado?.hora_inicio)} a ${formatearHora12h(session.horarioSeleccionado?.hora_fin)}*\n\n` +
             `🔔 Te enviaremos un recordatorio previo a tu cita. ¡Nos vemos para consentirte reina! 💕💅`,
         };
       }
@@ -1331,13 +1850,20 @@ export class WhatsAppFlow {
 
     const { data: clientes } = await supabase
       .from('clientes')
-      .select('id, telefono_wa');
+      .select('id, telefono_wa, email');
 
     const clienteIds = (clientes || [])
       .filter((c) => {
+        const lidGuardado = extraerDigitosLid(c.email);
+        if (lidGuardado && lidGuardado === cleanTel) return true;
         if (!c.telefono_wa) return false;
         const cClean = String(c.telefono_wa).replace(/\D/g, '');
-        return cClean.includes(ultimos10) || ultimos10.includes(cClean);
+        return (
+          cClean === cleanTel ||
+          (ultimos10.length === 10 &&
+            cClean.length <= 13 &&
+            (cClean.includes(ultimos10) || ultimos10.includes(cClean)))
+        );
       })
       .map((c) => c.id);
 
@@ -1417,12 +1943,8 @@ export class WhatsAppFlow {
       // CASO 2.1: NO ES UN COMPROBANTE BANCARIO (selfie, sticker, uña, forro, meme, etc.)
       if (analisis.es_comprobante_bancario === false) {
         const clienteNombre = reservaTarget.clientes?.nombre || 'reina';
-        const nombreManicurista = reservaTarget.canchas?.nombre || 'tu manicurista';
-        const horaInicio = new Date(reservaTarget.fecha_inicio).toLocaleTimeString('es-CO', {
-          hour: 'numeric',
-          minute: '2-digit',
-          timeZone: 'America/Bogota',
-        });
+        const nombreManicurista = obtenerNombreRealManicurista(reservaTarget.canchas, 'tu manicurista');
+        const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
         const anticipoFmt = '$' + Number(anticipoRequerido).toLocaleString('es-CO');
 
         let tiempoRestanteMsg = 'tienes hasta 30 minutos desde tu pre-reserva antes de que el turno se libere automáticamente';
@@ -1534,24 +2056,16 @@ export class WhatsAppFlow {
       session.paso = 'INICIO';
 
       const clienteNombre = reservaTarget.clientes?.nombre || 'reina';
-      const nombreManicurista = reservaTarget.canchas?.nombre || 'tu especialista';
+      const nombreManicurista = obtenerNombreRealManicurista(reservaTarget.canchas, 'tu especialista');
       const fechaCita = new Date(reservaTarget.fecha_inicio).toLocaleDateString('es-CO', {
         weekday: 'long',
         day: 'numeric',
         month: 'long',
         timeZone: 'America/Bogota',
       });
-      const horaInicio = new Date(reservaTarget.fecha_inicio).toLocaleTimeString('es-CO', {
-        hour: 'numeric',
-        minute: '2-digit',
-        timeZone: 'America/Bogota',
-      });
+      const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
       const horaFin = reservaTarget.fecha_fin
-        ? new Date(reservaTarget.fecha_fin).toLocaleTimeString('es-CO', {
-            hour: 'numeric',
-            minute: '2-digit',
-            timeZone: 'America/Bogota',
-          })
+        ? formatearFechaHora12h(reservaTarget.fecha_fin)
         : '';
 
       const abonoFmt = '$' + Number(abonoMonto).toLocaleString('es-CO');
@@ -1613,14 +2127,9 @@ export class WhatsAppFlow {
       const anticipoFmt = '$' + Number(anticipoRequerido).toLocaleString('es-CO');
       const cuentasMsg = formatearCuentasRecaudoMensaje(complejo);
       const clienteNombre = reservaTarget.clientes?.nombre || 'reina';
-      const nombreManicurista = reservaTarget.canchas?.nombre || 'tu manicurista';
+      const nombreManicurista = obtenerNombreRealManicurista(reservaTarget.canchas, 'tu manicurista');
 
-        const horaInicio = new Date(reservaTarget.fecha_inicio).toLocaleTimeString('es-CO', {
-          timeZone: 'America/Bogota',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        });
+        const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
 
         const fechaCita = new Date(reservaTarget.fecha_inicio).toLocaleDateString('es-CO', {
           timeZone: 'America/Bogota',
@@ -1845,16 +2354,18 @@ export class WhatsAppFlow {
 
       const { data: clientes } = await supabase
         .from('clientes')
-        .select('id, telefono_wa');
+        .select('id, telefono_wa, email');
 
       const clienteIds = (clientes || [])
         .filter((c) => {
+          const lidGuardado = extraerDigitosLid(c.email);
+          if (lidGuardado && lidGuardado === cleanTel) return true;
           if (!c.telefono_wa) return false;
           const cClean = String(c.telefono_wa).replace(/\D/g, '');
           return (
             telVariaciones.includes(c.telefono_wa) ||
             telVariaciones.includes(cClean) ||
-            cClean.slice(-10) === ultimos10
+            (ultimos10.length === 10 && cClean.length <= 13 && cClean.slice(-10) === ultimos10)
           );
         })
         .map((c) => c.id);
@@ -1891,10 +2402,7 @@ export class WhatsAppFlow {
 
     if (!reserva) {
       const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
-      const cleanTel = telefono.replace(/\D/g, '');
-      const queryParams = new URLSearchParams();
-      if (cleanTel) queryParams.set('tel', cleanTel);
-      const urlAgenda = `${baseUrl}${queryParams.toString() ? `?${queryParams.toString()}` : ''}`;
+      const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono });
       const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
 
       if (esReagendar) {
@@ -1940,18 +2448,40 @@ export class WhatsAppFlow {
     const esSpa = complejoRes?.slug === 'mimate-nails' || complejoRes?.tipo_negocio === 'belleza_unas';
     reserva = hidratarHorarioRealWa(reserva);
 
-    const fechaCita = new Date(reserva.fecha_inicio).toLocaleDateString('es-CO', {
+    // Buscar si la clienta tiene citas múltiples/consecutivas ese mismo día para confirmar o cancelar todo el bloque
+    const dtCita = new Date(reserva.fecha_inicio);
+    let citasDelMismoDia: any[] = [reserva];
+    if (reserva.cliente_id) {
+      const desdeIso = new Date(dtCita.getTime() - 12 * 60 * 60 * 1000).toISOString();
+      const hastaIso = new Date(dtCita.getTime() + 12 * 60 * 60 * 1000).toISOString();
+      const { data: citasCoincidentes } = await supabase
+        .from('reservas')
+        .select('*, canchas(*)')
+        .eq('cliente_id', reserva.cliente_id)
+        .neq('estado', 'cancelada')
+        .gte('fecha_inicio', desdeIso)
+        .lte('fecha_inicio', hastaIso);
+
+      if (citasCoincidentes && citasCoincidentes.length > 0) {
+        citasDelMismoDia = citasCoincidentes;
+      }
+    }
+
+    // Ordenar por hora de inicio (la primera cita marca la hora de inicio de atención)
+    citasDelMismoDia.sort((a, b) => new Date(a.fecha_inicio).getTime() - new Date(b.fecha_inicio).getTime());
+    const primeraCita = citasDelMismoDia[0];
+
+    const fechaCita = new Date(primeraCita.fecha_inicio).toLocaleDateString('es-CO', {
       timeZone: 'America/Bogota',
       weekday: 'long',
       day: '2-digit',
       month: '2-digit',
     });
-    const horaInicio = new Date(reserva.fecha_inicio).toLocaleTimeString('es-CO', {
-      timeZone: 'America/Bogota',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+    const horaInicio = formatearFechaHora12h(primeraCita.fecha_inicio);
+
+    const nombresEspecialistas = Array.from(
+      new Set(citasDelMismoDia.map((c) => obtenerNombreRealManicurista(c.canchas, 'tu especialista')))
+    ).join(' y ');
 
     // CASO 1: CONFIRMAR CITA
     if (esConfirmar) {
@@ -1976,7 +2506,7 @@ export class WhatsAppFlow {
             `🌸 *Hola ${reserva.clientes?.nombre || 'reina'}, tu turno está pre-apartado* 💕\n\n` +
             `📅 Fecha: *${fechaCita}*\n` +
             `⏰ Hora: *${horaInicio}*\n` +
-            `👩‍🎨 Manicurista: *${cancha.nombre}*\n\n` +
+            `👩‍🎨 Especialista: *${nombresEspecialistas}*\n\n` +
             `💰 Total del servicio: *${totalFmt}*\n` +
             (esTotalidad
               ? `💳 *Valor a transferir (100% del servicio):* *${anticipoFmt}*\n` +
@@ -1992,11 +2522,14 @@ export class WhatsAppFlow {
         };
       }
 
-      if (!notasActuales.includes('[CONFIRMADA_POR_CLIENTA]')) {
-        await supabase
-          .from('reservas')
-          .update({ notas: `${notasActuales} [CONFIRMADA_POR_CLIENTA]`.replace(/\s*\[POR_CONFIRMAR_CLIENTA\]/g, '').trim() })
-          .eq('id', reserva.id);
+      for (const c of citasDelMismoDia) {
+        const n = c.notas || '';
+        if (!n.includes('[CONFIRMADA_POR_CLIENTA]')) {
+          await supabase
+            .from('reservas')
+            .update({ notas: `${n} [CONFIRMADA_POR_CLIENTA]`.replace(/\s*\[POR_CONFIRMAR_CLIENTA\]/g, '').trim() })
+            .eq('id', c.id);
+        }
       }
 
       const exigeAnticipo = requiereAnticipoParaFecha(complejoRes, reserva.fecha_inicio) || Number(reserva.valor_anticipo_requerido) > 0;
@@ -2008,7 +2541,7 @@ export class WhatsAppFlow {
       return {
         texto:
           `🌸✨ *¡CITA CONFIRMADA EXITOSAMENTE!* ✨🌸\n\n` +
-          `¡Muchísimas gracias reina! Tu asistencia para el *${fechaCita}* a las *${horaInicio}* con *${cancha.nombre}* está 100% reconfirmada.${detallePagoConfirmado}\n` +
+          `¡Muchísimas gracias reina! Tu asistencia para el *${fechaCita}* a las *${horaInicio}* con *${nombresEspecialistas}* está 100% reconfirmada.${detallePagoConfirmado}\n` +
           `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
           `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
           `¡Nos vemos para consentirte y dejarte hermosa! 💕💅`,
@@ -2017,14 +2550,15 @@ export class WhatsAppFlow {
 
     // CASO 2: CANCELAR CITA
     if (esCancelar) {
-      const notasActuales = reserva.notas || '';
-      await supabase
-        .from('reservas')
-        .update({
-          estado: 'cancelada',
-          notas: `${notasActuales} [CANCELADA_POR_CLIENTA]`.trim(),
-        })
-        .eq('id', reserva.id);
+      for (const c of citasDelMismoDia) {
+        await supabase
+          .from('reservas')
+          .update({
+            estado: 'cancelada',
+            notas: `${c.notas || ''} [CANCELADA_POR_CLIENTA]`.trim(),
+          })
+          .eq('id', c.id);
+      }
 
       session.reservaId = undefined;
       session.paso = 'INICIO';
@@ -2032,7 +2566,7 @@ export class WhatsAppFlow {
       return {
         texto:
           `🌸 *CITA CANCELADA*\n\n` +
-          `Hemos cancelado tu cita del *${fechaCita}* a las *${horaInicio}* con *${cancha.nombre}* y liberado el cupo en la agenda.\n\n` +
+          `Hemos cancelado tu cita del *${fechaCita}* a las *${horaInicio}* con *${nombresEspecialistas}* y liberado el cupo en la agenda.\n\n` +
           `Lamentamos que no puedas acompañarnos esta vez. Cuando desees volver a consentirte, puedes agendar en cualquier momento escribiendo *MENU* o desde nuestra web. ¡Que tengas un lindo día! 💕`,
       };
     }
@@ -2040,8 +2574,10 @@ export class WhatsAppFlow {
     // CASO 3: REAGENDAR (CAMBIAR FECHA)
     if (esReagendar) {
       const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
-      const cleanTel = telefono.replace(/\D/g, '');
-      const linkReagendar = `${baseUrl}/?reagendar=${reserva.id}&tel=${cleanTel}`;
+      const linkReagendar = this.construirUrlAgendaSpa(baseUrl, {
+        reagendarId: reserva.id,
+        telefono,
+      });
 
       const textoSinLink = esSpa
         ? `🌸 *REAGENDAR CITA - JL MÍMATE NAILS* 🌸\n\n` +

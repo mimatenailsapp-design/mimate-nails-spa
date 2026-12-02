@@ -1,8 +1,21 @@
 import { supabase } from '../config/supabase.js';
 import { BaileysService } from './baileysService.js';
-import { requiereAnticipoParaFecha } from './bookingService.js';
+import { requiereAnticipoParaFecha, obtenerNombreRealManicurista, formatearFechaHora12h } from './bookingService.js';
 
 export class ReminderService {
+  /**
+   * Helper para formatear la hora en formato 12 horas con am / pm (ej: 9:30 am, 1:00 pm)
+   */
+  private static formatearHora12(d: Date): string {
+    return formatearFechaHora12h(d);
+  }
+
+  /**
+   * Helper para obtener el nombre real de la especialista (Lili, Jhoana, Manuela)
+   */
+  private static obtenerNombreEspecialista(cancha: any): string {
+    return obtenerNombreRealManicurista(cancha, 'Especialista');
+  }
   /**
    * Ejecuta la rutina periódica de recordatorios:
    * 1. Recordatorio 1 día antes de la cita
@@ -52,6 +65,19 @@ export class ReminderService {
    */
   static async procesarRecordatoriosDiaAntes() {
     const ahora = new Date();
+
+    // Solo enviar recordatorios del día antes en horario diurno respetuoso (entre 8:00 a.m. y 8:00 p.m. en Colombia)
+    // para evitar escribir a las clientas en la madrugada (ej. a las 12:05 a.m.)
+    const horaStr = new Intl.DateTimeFormat('es-CO', {
+      timeZone: 'America/Bogota',
+      hour: 'numeric',
+      hour12: false,
+    }).format(ahora);
+    const horaActualCol = parseInt(horaStr, 10);
+    if (horaActualCol < 8 || horaActualCol >= 20) {
+      return { enviados: 0 };
+    }
+
     const fechaHoyCol = this.obtenerFechaCol(ahora);
 
     // Calculamos la fecha de mañana en Colombia
@@ -72,7 +98,20 @@ export class ReminderService {
     if (error || !reservas) return { enviados: 0 };
 
     const regexHorarioReal = /\[HORARIO_REAL:([^|\]]+)\|([^\]]+)\]/i;
-    let enviados = 0;
+
+    interface CitaAgrupada {
+      r: any;
+      dInicio: Date;
+      notas: string;
+      servicio: string;
+      especialista: string;
+      nombreCliente: string;
+      telefono: string;
+      complejo: any;
+    }
+
+    const mapaGrupos = new Map<string, CitaAgrupada[]>();
+
     for (const r of reservas) {
       const notas = r.notas || '';
       // Si ya recibió recordatorio de cualquier tipo, NUNCA enviar otro
@@ -90,17 +129,16 @@ export class ReminderService {
           ? matchReal[1].trim()
           : r.fecha_inicio;
       const dInicio = new Date(fechaInicioRealIso);
-      if (dInicio.getTime() <= ahora.getTime() || dInicio.getTime() > ahora.getTime() + 36 * 60 * 60 * 1000) {
+      if (dInicio.getTime() <= ahora.getTime()) {
         continue;
       }
       const fechaCitaCol = this.obtenerFechaCol(dInicio);
 
-      // Si la cita es para HOY en Colombia, este método NO la procesa (le corresponde al de 3 horas antes)
-      if (fechaCitaCol === fechaHoyCol) {
+      // El recordatorio de 1 día antes aplica ESTRICTAMENTE cuando la cita es MAÑANA en Colombia
+      if (fechaCitaCol !== fechaMananaCol) {
         continue;
       }
 
-      // Si la cita es para MAÑANA (o días posteriores dentro de la ventana de aviso):
       const cliente = r.clientes as any;
       const cancha = r.canchas as any;
       const complejo = cancha?.complejos as any;
@@ -111,45 +149,88 @@ export class ReminderService {
       const matchNom = notas.match(/Clienta:\s*([^|[\n]+)/i);
       if (matchNom && matchNom[1]) nombreCliente = matchNom[1].trim();
 
-      const fechaCita = dInicio.toLocaleDateString('es-CO', {
+      let servicio = 'tu servicio de uñas';
+      const matchSvc = notas.match(/Servicio:\s*([^|[\n]+)/i);
+      if (matchSvc && matchSvc[1]) servicio = matchSvc[1].trim();
+
+      const especialista = this.obtenerNombreEspecialista(cancha);
+
+      // Clave de agrupación: teléfono limpio (últimos 10 dígitos) para unificar citas seguidas/simultáneas de la misma clienta
+      const cleanTel = telefono.replace(/\D/g, '');
+      const keyGrupo = cleanTel.length >= 10 ? cleanTel.slice(-10) : (r.cliente_id || cleanTel);
+
+      const item: CitaAgrupada = {
+        r,
+        dInicio,
+        notas,
+        servicio,
+        especialista,
+        nombreCliente,
+        telefono,
+        complejo,
+      };
+
+      if (!mapaGrupos.has(keyGrupo)) {
+        mapaGrupos.set(keyGrupo, []);
+      }
+      mapaGrupos.get(keyGrupo)!.push(item);
+    }
+
+    let enviados = 0;
+
+    for (const [_, grupo] of mapaGrupos.entries()) {
+      // Ordenar por hora de inicio: la primera cita del día determina la hora y el saludo
+      grupo.sort((a, b) => a.dInicio.getTime() - b.dInicio.getTime());
+      const primera = grupo[0];
+
+      // Regla exacta de 24 horas: Se evalúa según la hora de la primera cita
+      const horasFaltantes = (primera.dInicio.getTime() - ahora.getTime()) / (1000 * 60 * 60);
+      if (horasFaltantes > 24) {
+        continue;
+      }
+
+      const fechaCita = primera.dInicio.toLocaleDateString('es-CO', {
         timeZone: 'America/Bogota',
         weekday: 'long',
         day: '2-digit',
         month: '2-digit',
         year: 'numeric',
       });
-      const horaInicio = dInicio.toLocaleTimeString('es-CO', {
-        timeZone: 'America/Bogota',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      });
+      const horaInicio = this.formatearHora12(primera.dInicio);
 
-      let servicio = 'tu servicio de uñas';
-      const matchSvc = notas.match(/Servicio:\s*([^|[\n]+)/i);
-      if (matchSvc && matchSvc[1]) servicio = matchSvc[1].trim();
+      // Unificar servicios sin duplicados (ej: "Semi pies + Retoque")
+      const serviciosList = Array.from(new Set(grupo.map((g) => g.servicio).filter(Boolean)));
+      const servicioTexto = serviciosList.join(' + ');
+      const etiquetaServicio = serviciosList.length > 1 ? '💅 *Servicios:*' : '💅 *Servicio:*';
 
-      const exigeAnticipo = requiereAnticipoParaFecha(complejo, dInicio) || Number(r.valor_anticipo_requerido) > 0;
+      // Unificar especialistas sin duplicados (ej: "Lili y Manuela" o simplemente "Lili")
+      const especialistasList = Array.from(new Set(grupo.map((g) => g.especialista).filter(Boolean)));
+      const especialistaTexto = especialistasList.join(' y ');
+      const etiquetaEspecialista = especialistasList.length > 1 ? '👩‍🎨 *Especialistas:*' : '👩‍🎨 *Especialista:*';
+
+      const exigeAnticipo = grupo.some(
+        (g) => requiereAnticipoParaFecha(g.complejo, g.dInicio) || Number(g.r.valor_anticipo_requerido) > 0
+      );
       let notaPago = '✨ *Nota:* Recuerda que cancelas el valor en el spa (sin cobros anticipados).';
       if (exigeAnticipo) {
-        if (notas.includes('[COMPROBANTE_VALIDO_IA]') || notas.includes('[PAGO_APROBADO]')) {
+        const tienePagoAprobado = grupo.some(
+          (g) => g.notas.includes('[COMPROBANTE_VALIDO_IA]') || g.notas.includes('[PAGO_APROBADO]')
+        );
+        if (tienePagoAprobado) {
           notaPago = '✨ *Nota:* Tu abono de anticipo ya fue validado con éxito. El saldo restante lo cancelas en el spa.';
         } else {
           notaPago = '✨ *Nota:* Recuerda que tu cita cuenta con abono registrado.';
         }
       }
 
-      const esManana = fechaCitaCol === fechaMananaCol;
-      const encabezado = esManana
-        ? `💅✨ *RECORDATORIO DE TU CITA MAÑANA - JL MÍMATE NAILS* 🌸`
-        : `💅✨ *RECORDATORIO DE TU CITA - JL MÍMATE NAILS* 🌸`;
-      const saludoTiempo = esManana ? 'para *mañana*:' : `para el *${fechaCita}*:`;
+      const encabezado = `💅✨ *RECORDATORIO DE TU CITA MAÑANA - JL MÍMATE NAILS* 🌸`;
+      const saludoTiempo = 'para *mañana*:';
 
       const mensaje =
         `${encabezado}\n\n` +
-        `¡Hola *${nombreCliente}*! Te recordamos con mucho cariño tu cita programada ${saludoTiempo}\n\n` +
-        `💅 *Servicio:* ${servicio}\n` +
-        `👩‍🎨 *Especialista:* ${cancha.nombre}\n` +
+        `¡Hola *${primera.nombreCliente}*! Te recordamos con mucho cariño tu cita programada ${saludoTiempo}\n\n` +
+        `${etiquetaServicio} ${servicioTexto}\n` +
+        `${etiquetaEspecialista} ${especialistaTexto}\n` +
         `📅 *Fecha:* ${fechaCita}\n` +
         `⏰ *Hora:* ${horaInicio}\n\n` +
         `📍 *Lugar:* Pereira, Cuba (Calle 66 bis #26-57)\n` +
@@ -157,25 +238,29 @@ export class ReminderService {
         `¡Nos vemos pronto para consentirte reina! 💕`;
 
       const botonesOpciones = [
-        { id: `confirmar_cita_${r.id}`, title: '✅ Confirmar Cita' },
-        { id: `cancelar_cita_${r.id}`, title: '❌ Cancelar Cita' },
-        { id: `reagendar_cita_${r.id}`, title: '📅 Cambiar Fecha' },
+        { id: `confirmar_cita_${primera.r.id}`, title: '✅ Confirmar Cita' },
+        { id: `cancelar_cita_${primera.r.id}`, title: '❌ Cancelar Cita' },
+        { id: `reagendar_cita_${primera.r.id}`, title: '📅 Cambiar Fecha' },
       ];
 
-      await this.enviarWhatsApp(
-        telefono,
+      const enviadoExitoso = await this.enviarWhatsApp(
+        primera.telefono,
         mensaje,
-        complejo?.whatsapp_token,
-        complejo?.whatsapp_phone_number_id,
+        primera.complejo?.whatsapp_token,
+        primera.complejo?.whatsapp_phone_number_id,
         botonesOpciones
       );
 
-      await supabase
-        .from('reservas')
-        .update({ notas: `${notas} [REC_1_DIA] [REC_ENVIADO]`.trim() })
-        .eq('id', r.id);
-
-      enviados++;
+      if (enviadoExitoso) {
+        // Marcar todas las citas del grupo para que no se envíe un segundo recordatorio
+        for (const item of grupo) {
+          await supabase
+            .from('reservas')
+            .update({ notas: `${item.notas} [REC_1_DIA] [REC_ENVIADO]`.trim() })
+            .eq('id', item.r.id);
+        }
+        enviados += grupo.length;
+      }
     }
 
     return { enviados };
@@ -207,7 +292,20 @@ export class ReminderService {
     const minVentanaMs = ahora.getTime() + 2 * 60 * 60 * 1000;
     const maxVentanaMs = ahora.getTime() + 3.5 * 60 * 60 * 1000;
 
-    let enviados = 0;
+    interface CitaMismoDia {
+      r: any;
+      dInicio: Date;
+      notas: string;
+      servicio: string;
+      especialista: string;
+      nombreCliente: string;
+      telefono: string;
+      complejo: any;
+      esSpa: boolean;
+    }
+
+    const mapaGruposMismoDia = new Map<string, CitaMismoDia[]>();
+
     for (const r of reservas) {
       const notas = r.notas || '';
       // Si ya recibió recordatorio de 1 día antes o de mismo día, NUNCA volver a enviar
@@ -247,62 +345,95 @@ export class ReminderService {
       const matchNom = notas.match(/Clienta:\s*([^|[\n]+)/i);
       if (matchNom && matchNom[1]) nombreCliente = matchNom[1].trim();
 
-      const horaInicio = dInicio.toLocaleTimeString('es-CO', {
-        timeZone: 'America/Bogota',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
-      });
-
       let servicio = 'tu servicio de uñas';
       const matchSvc = notas.match(/Servicio:\s*([^|[\n]+)/i);
       if (matchSvc && matchSvc[1]) servicio = matchSvc[1].trim();
 
+      const especialista = this.obtenerNombreEspecialista(cancha);
+      const cleanTel = telefono.replace(/\D/g, '');
+      const keyGrupo = cleanTel.length >= 10 ? cleanTel.slice(-10) : (r.cliente_id || cleanTel);
+
+      const item: CitaMismoDia = {
+        r,
+        dInicio,
+        notas,
+        servicio,
+        especialista,
+        nombreCliente,
+        telefono,
+        complejo,
+        esSpa,
+      };
+
+      if (!mapaGruposMismoDia.has(keyGrupo)) {
+        mapaGruposMismoDia.set(keyGrupo, []);
+      }
+      mapaGruposMismoDia.get(keyGrupo)!.push(item);
+    }
+
+    let enviados = 0;
+
+    for (const [_, grupo] of mapaGruposMismoDia.entries()) {
+      grupo.sort((a, b) => a.dInicio.getTime() - b.dInicio.getTime());
+      const primera = grupo[0];
+      const horaInicio = this.formatearHora12(primera.dInicio);
+
+      const serviciosList = Array.from(new Set(grupo.map((g) => g.servicio).filter(Boolean)));
+      const servicioTexto = serviciosList.join(' + ');
+      const etiquetaServicio = serviciosList.length > 1 ? '💅 *Servicios:*' : '💅 *Servicio:*';
+
+      const especialistasList = Array.from(new Set(grupo.map((g) => g.especialista).filter(Boolean)));
+      const especialistaTexto = especialistasList.join(' y ');
+      const etiquetaEspecialista = especialistasList.length > 1 ? '👩‍🎨 *Especialistas:*' : '👩‍🎨 *Especialista:*';
+
       let mensaje = '';
       let botonesOpciones: Array<{ id: string; title: string }> | undefined;
 
-      if (esSpa) {
+      if (primera.esSpa) {
         mensaje =
           `🔔 *RECORDATORIO DE TU CITA HOY (EN 3 HORAS) - JL MÍMATE NAILS* 🌸\n\n` +
-          `¡Hola *${nombreCliente}*! Te recordamos con mucho amor tu cita programada para *hoy a las ${horaInicio}*:\n\n` +
-          `💅 *Servicio:* ${servicio}\n` +
-          `👩‍🎨 *Especialista:* ${cancha.nombre}\n` +
+          `¡Hola *${primera.nombreCliente}*! Te recordamos con mucho amor tu cita programada para *hoy a las ${horaInicio}*:\n\n` +
+          `${etiquetaServicio} ${servicioTexto}\n` +
+          `${etiquetaEspecialista} ${especialistaTexto}\n` +
           `⏰ *Hora:* ${horaInicio}\n` +
           `📍 *Lugar:* Pereira, Cuba (Calle 66 bis #26-57)\n\n` +
           `¡Te esperamos con amor reina! 💕💅`;
 
         botonesOpciones = [
-          { id: `confirmar_cita_${r.id}`, title: '✅ Confirmar Cita' },
-          { id: `cancelar_cita_${r.id}`, title: '❌ Cancelar Cita' },
-          { id: `reagendar_cita_${r.id}`, title: '📅 Cambiar Fecha' },
+          { id: `confirmar_cita_${primera.r.id}`, title: '✅ Confirmar Cita' },
+          { id: `cancelar_cita_${primera.r.id}`, title: '❌ Cancelar Cita' },
+          { id: `reagendar_cita_${primera.r.id}`, title: '📅 Cambiar Fecha' },
         ];
       } else {
         mensaje =
           `🔔 *RECORDATORIO DE TU TURNO HOY (EN 3 HORAS)*\n\n` +
-          `¡Hola *${nombreCliente}*! Te recordamos tu cita hoy en *${complejo.nombre}* a las *${horaInicio}* con ${cancha.nombre}.\n\n` +
+          `¡Hola *${primera.nombreCliente}*! Te recordamos tu cita hoy en *${primera.complejo.nombre}* a las *${horaInicio}* con ${especialistaTexto}.\n\n` +
           `Te esperamos puntualmente. ¡Que tengas un excelente día!`;
 
         botonesOpciones = [
-          { id: `confirmar_cita_${r.id}`, title: '✅ Confirmar' },
-          { id: `cancelar_cita_${r.id}`, title: '❌ Cancelar' },
-          { id: `reagendar_cita_${r.id}`, title: '📅 Cambiar Fecha' },
+          { id: `confirmar_cita_${primera.r.id}`, title: '✅ Confirmar' },
+          { id: `cancelar_cita_${primera.r.id}`, title: '❌ Cancelar' },
+          { id: `reagendar_cita_${primera.r.id}`, title: '📅 Cambiar Fecha' },
         ];
       }
 
-      await this.enviarWhatsApp(
-        telefono,
+      const enviadoExitoso = await this.enviarWhatsApp(
+        primera.telefono,
         mensaje,
-        complejo?.whatsapp_token,
-        complejo?.whatsapp_phone_number_id,
+        primera.complejo?.whatsapp_token,
+        primera.complejo?.whatsapp_phone_number_id,
         botonesOpciones
       );
 
-      await supabase
-        .from('reservas')
-        .update({ notas: `${notas} [REC_MISMO_DIA] [REC_ENVIADO]`.trim() })
-        .eq('id', r.id);
-
-      enviados++;
+      if (enviadoExitoso) {
+        for (const item of grupo) {
+          await supabase
+            .from('reservas')
+            .update({ notas: `${item.notas} [REC_MISMO_DIA] [REC_ENVIADO]`.trim() })
+            .eq('id', item.r.id);
+        }
+        enviados += grupo.length;
+      }
     }
 
     return { enviados };
@@ -314,7 +445,7 @@ export class ReminderService {
     _tokenOverride?: string,
     _phoneIdOverride?: string,
     botones?: Array<{ id: string; title: string }>
-  ) {
+  ): Promise<boolean> {
     let cleanPhone = to.replace(/\D/g, '');
     if (cleanPhone.length === 10 && cleanPhone.startsWith('3')) {
       cleanPhone = `57${cleanPhone}`;
@@ -323,8 +454,10 @@ export class ReminderService {
     const enviado = await BaileysService.enviarMensajeDirecto(cleanPhone, message, botones);
     if (enviado) {
       console.log(`✅ [RECORDATORIO BAILEYS ENVIADO a ${cleanPhone}]`);
+      return true;
     } else {
       console.warn(`⚠️ [RECORDATORIO BAILEYS NO ENVIADO a ${cleanPhone}]: No conectado o número fuera de lista blanca.`);
+      return false;
     }
   }
 }

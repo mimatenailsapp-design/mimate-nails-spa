@@ -134,6 +134,9 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
       // Lista de modelos ordenados por modernidad y precisión en visión (todos con capa gratuita en Google AI Studio)
       const modelosDisponibles = [
         process.env.GEMINI_MODEL,
+        'gemini-4-hydrogen',
+        'gemini-4-neon',
+        'gemini-flash-latest',
         'gemini-3.8-flash',
         'gemini-3.7-flash',
         'gemini-3.6-flash',
@@ -146,6 +149,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
 
       let response: any = null;
       let ultimoError: any = null;
+      let rawTextValidado = '';
 
       for (const modelo of modelosDisponibles) {
         try {
@@ -169,12 +173,18 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
               generationConfig: {
                 temperature: 0.1,
                 response_mime_type: 'application/json',
+                ...(modelo.includes('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
               },
             },
             { headers: { 'Content-Type': 'application/json' }, timeout: 15000 }
           );
 
-          if (response?.data?.candidates?.[0]?.content?.parts?.[0]?.text) {
+          const parts = response?.data?.candidates?.[0]?.content?.parts || [];
+          const textPart =
+            parts.find((p: any) => !p?.thought && typeof p?.text === 'string')?.text ||
+            parts[0]?.text;
+          if (textPart) {
+            rawTextValidado = textPart;
             console.log(`✅ Comprobante auditado con éxito usando modelo: ${modelo}`);
             break;
           }
@@ -188,7 +198,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
         throw ultimoError || new Error('No se pudo procesar el comprobante con los modelos de Gemini disponibles');
       }
 
-      const rawText = response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      const rawText = rawTextValidado;
       if (!rawText) {
         throw new Error('Respuesta vacía de Gemini Flash');
       }

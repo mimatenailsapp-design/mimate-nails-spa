@@ -43,7 +43,12 @@ export function getMontoAnticipoFijo(complejo: any): number {
     const num = Number(raw.split('|')[0]);
     if (!isNaN(num) && num > 0) return num;
   }
-  if (complejo?.whatsapp_token && typeof complejo.whatsapp_token === 'string') {
+  if (
+    complejo?.whatsapp_token &&
+    typeof complejo.whatsapp_token === 'string' &&
+    complejo.whatsapp_token.length <= 500 &&
+    !complejo.whatsapp_token.includes('"creds.json"')
+  ) {
     try {
       if (complejo.whatsapp_token.startsWith('{')) {
         const parsed = JSON.parse(complejo.whatsapp_token);
@@ -107,6 +112,94 @@ export function formatearCuentasRecaudoMensaje(complejo: any): string {
   lineas.push(`• *Titular de la cuenta:* ${titular}`);
 
   return lineas.join('\n');
+}
+
+/**
+ * Convierte una hora en formato "HH:mm" / "HH:mm:ss" a formato legible de 12 horas (ej: "9:30 am", "7:30 pm").
+ */
+export function formatearHora12h(horaRaw?: string | null, fallback: string = ''): string {
+  const raw = String(horaRaw || '').trim();
+  if (!raw) return fallback;
+
+  // Si ya trae am/pm (o a. m./p. m.), solo normalizar formato limpio
+  const matchYa12 = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])\.?\s*m\.?$/i);
+  if (matchYa12) {
+    let h = parseInt(matchYa12[1], 10);
+    const m = matchYa12[2];
+    const suf = matchYa12[3].toLowerCase() === 'p' ? 'pm' : 'am';
+    if (h === 0) h = 12;
+    else if (h > 12) h -= 12;
+    return `${h}:${m} ${suf}`;
+  }
+
+  const match24 = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?/);
+  if (!match24) return raw || fallback;
+
+  const hh = parseInt(match24[1], 10);
+  const mm = match24[2];
+  if (isNaN(hh) || hh < 0 || hh > 23) return raw || fallback;
+
+  const periodo = hh >= 12 ? 'pm' : 'am';
+  const hora12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${hora12}:${mm} ${periodo}`;
+}
+
+/**
+ * Formatea una fecha/timestamp a hora de 12 horas en zona horaria Colombia (ej: "3:30 pm").
+ */
+export function formatearFechaHora12h(fecha: Date | string, timeZone: string = 'America/Bogota'): string {
+  const d = fecha instanceof Date ? fecha : new Date(fecha);
+  if (isNaN(d.getTime())) return '';
+  const hhMm = d.toLocaleTimeString('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  return formatearHora12h(hhMm);
+}
+
+/**
+ * Normaliza cualquier hora en formato 24 horas presente en un texto libre (ej. respuestas de IA)
+ * a formato 12 horas con "am" y "pm", preservando URLs y timestamps ISO intactos.
+ */
+export function normalizarHorasTextoA12h(texto: string): string {
+  if (!texto) return texto;
+
+  const protegidos: string[] = [];
+  let protegido = texto.replace(/https?:\/\/\S+|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?/g, (m) => {
+    const token = `__PROTECTED_TIME_TOKEN_${protegidos.length}__`;
+    protegidos.push(m);
+    return token;
+  });
+
+  // Normalizar "a. m." / "p. m." (incluyendo espacios no separables) a "am" / "pm"
+  protegido = protegido.replace(/(\b\d{1,2}:\d{2})[\s\u00a0]*([ap])\.?[\s\u00a0]*m\.?(?=\W|$)/gi, (_, hhmm, ap) => {
+    return `${hhmm} ${ap.toLowerCase()}m`;
+  });
+
+  // Convertir horas 24h (13:00-23:59, 00:00-00:59, 12:00-12:59 sin am/pm, y 01:00-09:59 con cero inicial sin am/pm)
+  protegido = protegido.replace(/(?<![:\d$])(\d{1,2}):(\d{2})(?![:\d])([\s\u00a0]*(?:am|pm)\b)?/gi, (full, hhStr, mmStr, ampmPart) => {
+    const hh = parseInt(hhStr, 10);
+    const mm = parseInt(mmStr, 10);
+    if (isNaN(hh) || isNaN(mm) || mm < 0 || mm > 59 || hh > 23) return full;
+
+    if (ampmPart) {
+      const suf = ampmPart.trim().toLowerCase();
+      const hora12 = hh % 12 === 0 ? 12 : hh % 12;
+      return `${hora12}:${mmStr} ${suf}`;
+    }
+
+    if ((hh >= 13 && hh <= 23) || hh === 0 || hh === 12 || (hh >= 1 && hh <= 9 && hhStr.startsWith('0'))) {
+      const periodo = hh >= 12 ? 'pm' : 'am';
+      const hora12 = hh % 12 === 0 ? 12 : hh % 12;
+      return `${hora12}:${mmStr} ${periodo}`;
+    }
+
+    return full;
+  });
+
+  return protegido.replace(/__PROTECTED_TIME_TOKEN_(\d+)__/g, (_, idx) => protegidos[Number(idx)] ?? '');
 }
 
 /**
@@ -195,12 +288,37 @@ export const MAPA_MANICURISTAS: Record<string, { nombre: string; foto: string | 
 
 export function enriquecerCancha<T extends { id?: string; nombre?: string }>(cancha: T): T & { foto?: string | null } {
   if (!cancha) return cancha;
-  const match = (cancha.id && MAPA_MANICURISTAS[cancha.id]) ||
-                (cancha.nombre && MAPA_MANICURISTAS[cancha.nombre]);
+  const rawNombre = String(cancha.nombre || '').trim();
+  const nLower = rawNombre.toLowerCase();
+  const match =
+    (cancha.id && MAPA_MANICURISTAS[cancha.id]) ||
+    (rawNombre && MAPA_MANICURISTAS[rawNombre]) ||
+    (nLower === '1' || nLower.includes('manicurista 1')
+      ? MAPA_MANICURISTAS['Manicurista 1']
+      : nLower === '2' || nLower.includes('manicurista 2')
+      ? MAPA_MANICURISTAS['Manicurista 2']
+      : nLower === '3' || nLower.includes('manicurista 3')
+      ? MAPA_MANICURISTAS['Manicurista 3']
+      : undefined);
   if (match) {
     return { ...cancha, nombre: match.nombre, foto: match.foto };
   }
   return cancha;
+}
+
+/**
+ * Retorna siempre el nombre real configurado de la especialista (Lili, Jhoana, Manuela),
+ * evitando mostrar etiquetas internas como "Manicurista 1/2/3".
+ */
+export function obtenerNombreRealManicurista(canchaOrNombre?: any, fallback: string = 'Especialista'): string {
+  if (!canchaOrNombre) return fallback;
+  const obj =
+    typeof canchaOrNombre === 'string'
+      ? { nombre: canchaOrNombre }
+      : canchaOrNombre;
+  const enr = enriquecerCancha(obj);
+  const limpio = String(enr?.nombre || '').trim();
+  return limpio || fallback;
 }
 
 export interface HorarioDisponible {
@@ -210,14 +328,59 @@ export interface HorarioDisponible {
   precio: number;
 }
 
+const normalizarTextoComparacion = (texto: string): string =>
+  texto
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/**
+ * Determina si un identificador corresponde a un LID interno de WhatsApp (y no a un teléfono celular real).
+ */
+export function esIdentificadorLid(valor?: string | null): boolean {
+  if (!valor) return false;
+  const raw = String(valor).trim().toLowerCase();
+  if (!raw) return false;
+  if (raw.startsWith('lid:') || raw.endsWith('@lid')) return true;
+  const digitos = raw.split('@')[0].replace(/\D/g, '');
+  return digitos.length >= 14;
+}
+
+/**
+ * Extrae únicamente los dígitos de un identificador LID si aplica; retorna '' si es un teléfono normal.
+ */
+export function extraerDigitosLid(valor?: string | null): string {
+  if (!esIdentificadorLid(valor)) return '';
+  return String(valor || '').split('@')[0].replace(/\D/g, '');
+}
+
 export class BookingService {
+  private static cacheComplejos: { data: Complejo[]; expiraEn: number } | null = null;
+
+  static invalidarCacheComplejos(): void {
+    this.cacheComplejos = null;
+  }
+
   /**
-   * Obtiene todos los complejos registrados (Multi-empresa)
+   * Obtiene todos los complejos registrados (Multi-empresa) con caché ligera en memoria (30s)
+   * y sin arrastrar el bundle pesado de sesión Baileys.
    */
-  static async getComplejos(): Promise<Complejo[]> {
+  static async getComplejos(forzarRefresco: boolean = false): Promise<Complejo[]> {
+    if (!forzarRefresco && this.cacheComplejos && Date.now() < this.cacheComplejos.expiraEn) {
+      return this.cacheComplejos.data;
+    }
     const { data, error } = await supabase.from('complejos').select('*').order('nombre');
     if (error) throw error;
-    return data || [];
+    const limpios = (data || []).map((c: any) => {
+      if (typeof c?.whatsapp_token === 'string' && c.whatsapp_token.includes('"creds.json"')) {
+        return { ...c, whatsapp_token: undefined };
+      }
+      return c;
+    });
+    this.cacheComplejos = { data: limpios, expiraEn: Date.now() + 30_000 };
+    return limpios;
   }
 
   /**
@@ -295,35 +458,211 @@ export class BookingService {
   }
 
   /**
-   * Obtiene o crea un cliente en la base de datos a partir de su número de WhatsApp
+   * Obtiene o crea un cliente en la base de datos asegurando que `telefono_wa`
+   * guarde únicamente números telefónicos reales y que los LIDs se vinculen aparte en `email`.
    */
-  static async getOrCreateCliente(telefono: string, nombre?: string) {
-    const { data: existing, error: findError } = await supabase
+  static async getOrCreateCliente(telefono: string, nombre?: string, lidWhatsapp?: string) {
+    const cleanLid = extraerDigitosLid(lidWhatsapp) || extraerDigitosLid(telefono);
+
+    // Nunca registrar ni sobrescribir `telefono_wa` con un LID nuevo como si fuera un celular real
+    if (esIdentificadorLid(telefono)) {
+      if (!cleanLid) return null;
+      const { data: existingLids, error: lidErr } = await supabase
+        .from('clientes')
+        .select('*')
+        .or(`email.eq.lid:${cleanLid},telefono_wa.eq.${cleanLid}`)
+        .limit(5);
+      if (lidErr) throw lidErr;
+      const existingLid = existingLids?.[0];
+      if (existingLid) {
+        if (nombre && nombre.trim() && nombre.trim() !== existingLid.nombre) {
+          await supabase
+            .from('clientes')
+            .update({ nombre: nombre.trim() })
+            .eq('id', existingLid.id);
+          existingLid.nombre = nombre.trim();
+        }
+        return existingLid;
+      }
+      return null;
+    }
+
+    const digits = String(telefono || '').replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 13) {
+      throw new Error('Número de teléfono inválido.');
+    }
+    const cleanPhone = digits.length === 10 && digits.startsWith('3') ? `57${digits}` : digits;
+    const sinPais = cleanPhone.replace(/^57/, '');
+    const nombreLimpio = nombre?.trim() || '';
+
+    const esNombreGenerico = (n?: string | null): boolean => {
+      const clean = String(n || '').trim().toLowerCase();
+      return !clean || clean === 'usuario whatsapp' || clean === 'cliente' || clean === 'clienta';
+    };
+
+    const { data: filasTel, error: findError } = await supabase
       .from('clientes')
       .select('*')
-      .eq('telefono_wa', telefono)
-      .maybeSingle();
+      .or(`telefono_wa.eq.${cleanPhone},telefono_wa.eq.${sinPais}`)
+      .order('creado_en', { ascending: true })
+      .limit(10);
 
     if (findError) throw findError;
 
-    if (existing) {
-      if (nombre && nombre.trim() && nombre.trim() !== existing.nombre) {
-        await supabase
-          .from('clientes')
-          .update({ nombre: nombre.trim() })
-          .eq('id', existing.id);
-        existing.nombre = nombre.trim();
+    let existingPhone: any = null;
+    if (filasTel && filasTel.length > 0) {
+      existingPhone = filasTel.find((f) => f.telefono_wa === cleanPhone) || filasTel[0];
+      const duplicadosTel = filasTel.filter((f) => f.id !== existingPhone.id);
+
+      if (duplicadosTel.length > 0) {
+        let mejorNombre = !esNombreGenerico(existingPhone.nombre) ? existingPhone.nombre : '';
+        let lidRescatado = extraerDigitosLid(existingPhone.email);
+
+        for (const dup of duplicadosTel) {
+          if (!mejorNombre && !esNombreGenerico(dup.nombre)) {
+            mejorNombre = dup.nombre;
+          }
+          if (!lidRescatado) {
+            lidRescatado = extraerDigitosLid(dup.email);
+          }
+          await supabase
+            .from('reservas')
+            .update({ cliente_id: existingPhone.id })
+            .eq('cliente_id', dup.id);
+          await supabase.from('clientes').delete().eq('id', dup.id);
+        }
+
+        const updatesConsolidacion: any = {};
+        if (existingPhone.telefono_wa !== cleanPhone) {
+          updatesConsolidacion.telefono_wa = cleanPhone;
+          existingPhone.telefono_wa = cleanPhone;
+        }
+        if (mejorNombre && mejorNombre !== existingPhone.nombre) {
+          updatesConsolidacion.nombre = mejorNombre;
+          existingPhone.nombre = mejorNombre;
+        }
+        if (lidRescatado && existingPhone.email !== `lid:${lidRescatado}`) {
+          updatesConsolidacion.email = `lid:${lidRescatado}`;
+          existingPhone.email = `lid:${lidRescatado}`;
+        }
+        if (Object.keys(updatesConsolidacion).length > 0) {
+          await supabase.from('clientes').update(updatesConsolidacion).eq('id', existingPhone.id);
+        }
       }
-      return existing;
+    }
+
+    // Buscar si existe un registro previo que guardó un LID en `telefono_wa`
+    let legacyLidRow: any = null;
+    if (cleanLid) {
+      const { data: byLids } = await supabase
+        .from('clientes')
+        .select('*')
+        .or(`telefono_wa.eq.${cleanLid},email.eq.lid:${cleanLid}`)
+        .limit(5);
+      const candidatoLid = (byLids || []).find((r) => !existingPhone || r.id !== existingPhone.id);
+      if (candidatoLid) legacyLidRow = candidatoLid;
+    } else if (nombreLimpio) {
+      const terminoSeguro = nombreLimpio.replace(/[%_]/g, '\\$&');
+      const { data: candidatosPorNombre } = await supabase
+        .from('clientes')
+        .select('*')
+        .ilike('nombre', terminoSeguro)
+        .limit(10);
+      const nombreNorm = normalizarTextoComparacion(nombreLimpio);
+      legacyLidRow =
+        (candidatosPorNombre || []).find(
+          (c) =>
+            esIdentificadorLid(c.telefono_wa) &&
+            normalizarTextoComparacion(c.nombre || '') === nombreNorm
+        ) || null;
+    }
+
+    // Caso 1: Existen ambas filas distintas (teléfono real y fila antigua con LID) -> fusionar reservas y eliminar duplicado LID
+    if (existingPhone && legacyLidRow && legacyLidRow.id !== existingPhone.id) {
+      const oldLid = cleanLid || extraerDigitosLid(legacyLidRow.telefono_wa) || extraerDigitosLid(legacyLidRow.email);
+      await supabase
+        .from('reservas')
+        .update({ cliente_id: existingPhone.id })
+        .eq('cliente_id', legacyLidRow.id);
+
+      const updatesPhone: any = {};
+      if (nombreLimpio && nombreLimpio !== existingPhone.nombre) {
+        updatesPhone.nombre = nombreLimpio;
+        existingPhone.nombre = nombreLimpio;
+      }
+      if (oldLid && existingPhone.email !== `lid:${oldLid}`) {
+        updatesPhone.email = `lid:${oldLid}`;
+        existingPhone.email = `lid:${oldLid}`;
+      }
+      if (Object.keys(updatesPhone).length > 0) {
+        await supabase.from('clientes').update(updatesPhone).eq('id', existingPhone.id);
+      }
+
+      await supabase.from('clientes').delete().eq('id', legacyLidRow.id);
+      if (oldLid) BaileysService.lidToPhoneMap.set(oldLid, cleanPhone);
+      return existingPhone;
+    }
+
+    // Caso 2: Solo existe la fila antigua con LID -> reparar in-place pasando teléfono real a `telefono_wa` y LID a `email`
+    if (!existingPhone && legacyLidRow) {
+      const oldLid = cleanLid || extraerDigitosLid(legacyLidRow.telefono_wa) || extraerDigitosLid(legacyLidRow.email);
+      const updatesLegacy: any = {
+        telefono_wa: cleanPhone,
+        nombre: nombreLimpio || legacyLidRow.nombre,
+      };
+      if (oldLid) updatesLegacy.email = `lid:${oldLid}`;
+
+      const { data: repaired, error: repErr } = await supabase
+        .from('clientes')
+        .update(updatesLegacy)
+        .eq('id', legacyLidRow.id)
+        .select()
+        .single();
+
+      if (oldLid) BaileysService.lidToPhoneMap.set(oldLid, cleanPhone);
+      if (!repErr && repaired) return repaired;
+      return { ...legacyLidRow, ...updatesLegacy };
+    }
+
+    // Caso 3: Ya existe por teléfono real (normalizar siempre a cleanPhone 573...)
+    if (existingPhone) {
+      const updates: any = {};
+      if (existingPhone.telefono_wa !== cleanPhone) {
+        updates.telefono_wa = cleanPhone;
+        existingPhone.telefono_wa = cleanPhone;
+      }
+      if (nombreLimpio && nombreLimpio !== existingPhone.nombre) {
+        updates.nombre = nombreLimpio;
+        existingPhone.nombre = nombreLimpio;
+      }
+      if (cleanLid && existingPhone.email !== `lid:${cleanLid}`) {
+        updates.email = `lid:${cleanLid}`;
+        existingPhone.email = `lid:${cleanLid}`;
+      }
+      if (Object.keys(updates).length > 0) {
+        await supabase.from('clientes').update(updates).eq('id', existingPhone.id);
+      }
+      if (cleanLid) BaileysService.lidToPhoneMap.set(cleanLid, cleanPhone);
+      return existingPhone;
+    }
+
+    // Caso 4: Clienta nueva -> crear con teléfono real y guardar LID aparte en `email` si aplica
+    const insertPayload: any = {
+      telefono_wa: cleanPhone,
+      nombre: nombreLimpio || 'Usuario WhatsApp',
+    };
+    if (cleanLid) {
+      insertPayload.email = `lid:${cleanLid}`;
     }
 
     const { data: created, error: createError } = await supabase
       .from('clientes')
-      .insert({ telefono_wa: telefono, nombre: nombre || 'Usuario WhatsApp' })
+      .insert(insertPayload)
       .select()
       .single();
 
     if (createError) throw createError;
+    if (cleanLid) BaileysService.lidToPhoneMap.set(cleanLid, cleanPhone);
     return created;
   }
 
@@ -531,11 +870,7 @@ export class BookingService {
         const complejo = cancha?.complejos as any;
 
         if (cliente?.telefono_wa) {
-          const horaStr = new Date(r.fecha_inicio).toLocaleTimeString('es-CO', {
-            hour: 'numeric',
-            minute: '2-digit',
-            timeZone: 'America/Bogota',
-          });
+          const horaStr = formatearFechaHora12h(r.fecha_inicio);
           const msgAviso =
             `🌸 *JL MÍMATE NAILS* 🌸\n\n` +
             `Hola *${cliente.nombre || 'Reina'}*, te informamos que tu turno para las *${horaStr}* ha sido liberado porque no recibimos el comprobante de anticipo dentro del tiempo límite.\n\n` +
