@@ -31,8 +31,41 @@ export class BaileysService {
   private static statusConexion: 'DESCONECTADO' | 'ESPERANDO_QR' | 'CONECTANDO' | 'CONECTADO' = 'DESCONECTADO';
   private static procesadosCache = new Set<string>();
 
-  // IDs de mensajes enviados por el propio bot (para distinguirlos de los escritos por una persona desde el celular/WhatsApp Web)
+  // IDs y marca temporal de envíos recientes del bot por destinatario (evita falsos silencios por ecos fromMe)
   private static botEnviadosIds = new Set<string>();
+  private static enviosBotRecientesPorJid = new Map<string, number>();
+
+  private static marcarEnvioBotEnCurso(destino: string): void {
+    const clave = this.claveSilencio(destino.split('@')[0]);
+    if (!clave) return;
+    this.enviosBotRecientesPorJid.set(clave, Date.now());
+  }
+
+  private static tuvoEnvioBotReciente(tel: string, ventanaMs: number = 12000): boolean {
+    const clave = this.claveSilencio(tel);
+    if (!clave) return false;
+    const ts = this.enviosBotRecientesPorJid.get(clave);
+    if (!ts) return false;
+    return Date.now() - ts <= ventanaMs;
+  }
+
+  private static esTextoPropioDelBot(texto: string): boolean {
+    const t = String(texto || '').trim();
+    if (!t) return false;
+    return [
+      '🌸 *JL MÍMATE NAILS*',
+      '🌸✨ *¡ANTICIPO APROBADO',
+      '🌸✨ *¡CITA 100% CONFIRMADA',
+      '🌸 *¡Hola',
+      '👩‍💼 *Atención',
+      '💬 Una encargada del spa',
+      '🔒 *¡Cita apartada',
+      '🔄 *Conversación reiniciada',
+      'BIENVENIDA A JL MÍMATE NAILS',
+      'ABRIR AGENDA:',
+      'Recibimos tu comprobante de pago',
+    ].some((firma) => t.includes(firma));
+  }
 
   // Silencio temporal del bot por chat (atención humana en curso): teléfono normalizado -> timestamp de expiración
   private static silenciosTemporales = new Map<string, number>();
@@ -886,7 +919,8 @@ export class BaileysService {
               }
             }
             const claveChat = m.key?.remoteJid ? jidNormalizedUser(m.key.remoteJid) : 'global';
-            this.encolarMensajeChat(claveChat, () => this.procesarMensajeEntrante(m));
+            const origenUpsert: 'notify' | 'append' = type === 'append' ? 'append' : 'notify';
+            this.encolarMensajeChat(claveChat, () => this.procesarMensajeEntrante(m, origenUpsert));
           }
         }
       });
@@ -914,6 +948,7 @@ export class BaileysService {
       this.statusConexion = 'DESCONECTADO';
       this.qrCode = null;
       this.procesadosCache.clear();
+      this.silenciosTemporales.clear();
       this.eventosDebug = [];
       console.log('🔄 Sesión limpiada por completo. Generando nuevo QR...');
       setTimeout(() => this.iniciar(), 1000);
@@ -925,7 +960,10 @@ export class BaileysService {
   /**
    * Procesa cada mensaje con las protecciones de lista blanca y comportamiento humano
    */
-  public static async procesarMensajeEntrante(m: WAMessage): Promise<void> {
+  public static async procesarMensajeEntrante(
+    m: WAMessage,
+    origenUpsert: 'notify' | 'append' = 'notify'
+  ): Promise<void> {
     if (!this.socket) return;
 
     const rawJid = m.key?.remoteJid || '';
@@ -973,6 +1011,23 @@ export class BaileysService {
     this.procesadosCache.add(msgId);
     if (this.procesadosCache.size > 2000) {
       this.procesadosCache.clear();
+    }
+
+    // Desenvolver contenido del mensaje ANTES de evaluar fromMe (incluyendo deviceSentMessage enviado desde el celular)
+    let messageContent: any = m.message;
+    while (
+      messageContent?.ephemeralMessage?.message ||
+      messageContent?.viewOnceMessage?.message ||
+      messageContent?.viewOnceMessageV2?.message ||
+      messageContent?.documentWithCaptionMessage?.message ||
+      messageContent?.deviceSentMessage?.message
+    ) {
+      messageContent =
+        messageContent.ephemeralMessage?.message ||
+        messageContent.viewOnceMessage?.message ||
+        messageContent.viewOnceMessageV2?.message ||
+        messageContent.documentWithCaptionMessage?.message ||
+        messageContent.deviceSentMessage?.message;
     }
 
     // Si viene de un LID pero trae senderPn / participantPn / remoteJidAlt / participant con teléfono real, mapearlo
@@ -1038,22 +1093,67 @@ export class BaileysService {
 
       // Mensaje enviado desde el celular / WhatsApp Web hacia una clienta (chat ordinario)
       if (!esChatPropio) {
-        // Esperar un instante por si es el eco de un mensaje del propio bot cuyo ID aún no se registró
-        await this.delay(1500);
         if (this.botEnviadosIds.has(msgId)) return;
 
-        // Mensaje escrito por una persona (admin / especialista): silenciar el bot SOLO para este chat
-        const textoHumano = (
-          m.message.conversation ||
-          m.message.extendedTextMessage?.text ||
-          ''
-        ).trim().toLowerCase();
+        const textoHumanoOriginal = String(
+          messageContent?.conversation ||
+            messageContent?.extendedTextMessage?.text ||
+            messageContent?.imageMessage?.caption ||
+            messageContent?.videoMessage?.caption ||
+            ''
+        ).trim();
+        const textoHumanoNorm = textoHumanoOriginal.toLowerCase();
 
-        if (textoHumano === '#bot' || textoHumano === '/bot') {
+        if (textoHumanoNorm === '#bot' || textoHumanoNorm === '/bot') {
           this.reactivarChat(telefonoLimpio);
-        } else {
-          this.silenciarChatTemporalmente(telefonoLimpio, 'respuesta humana');
+          return;
         }
+
+        // Nunca silenciar por sincronizaciones históricas (append) ni mensajes internos de protocolo
+        if (origenUpsert !== 'notify') return;
+
+        const esMensajeProtocolo = Boolean(
+          messageContent?.protocolMessage ||
+            messageContent?.senderKeyDistributionMessage ||
+            messageContent?.reactionMessage ||
+            messageContent?.keepInChatMessage ||
+            messageContent?.pinInChatMessage ||
+            messageContent?.pollUpdateMessage
+        );
+        const esContenidoHumanoReal = Boolean(
+          messageContent?.conversation ||
+            messageContent?.extendedTextMessage?.text ||
+            messageContent?.imageMessage ||
+            messageContent?.videoMessage ||
+            messageContent?.audioMessage ||
+            messageContent?.documentMessage ||
+            messageContent?.stickerMessage
+        );
+        if (esMensajeProtocolo || !esContenidoHumanoReal) return;
+
+        // Ignorar mensajes previos al arranque de la conexión actual (evita falsos silencios al reconectar)
+        const rawTs: any = m.messageTimestamp;
+        const tsSeg =
+          typeof rawTs === 'object' && rawTs !== null && 'low' in rawTs
+            ? Number(rawTs.low)
+            : Number(rawTs || 0);
+        const tsMs = tsSeg > 0 ? tsSeg * 1000 : 0;
+        if (tsMs > 0 && this.conectadoDesdeMs > 0 && tsMs < this.conectadoDesdeMs - 5000) {
+          return;
+        }
+
+        // Si coincide con envío reciente del bot o firma textual automática, no silenciar
+        if (this.tuvoEnvioBotReciente(telefonoLimpio) || this.esTextoPropioDelBot(textoHumanoOriginal)) {
+          return;
+        }
+
+        // Esperar un instante por si el eco llegó antes que terminara sendMessage()
+        await this.delay(1500);
+        if (this.botEnviadosIds.has(msgId) || this.tuvoEnvioBotReciente(telefonoLimpio)) {
+          return;
+        }
+
+        this.silenciarChatTemporalmente(telefonoLimpio, 'respuesta humana manual');
         return;
       }
       this.addDebugEvent('CHAT_PROPIO_TEST', { telefonoLimpio });
@@ -1078,24 +1178,7 @@ export class BaileysService {
       return;
     }
 
-    // 5. Desenvolver contenido del mensaje si viene encapsulado (efímeros, view-once, multimedia con caption, deviceSent)
-    let messageContent: any = m.message;
-    while (
-      messageContent?.ephemeralMessage?.message ||
-      messageContent?.viewOnceMessage?.message ||
-      messageContent?.viewOnceMessageV2?.message ||
-      messageContent?.documentWithCaptionMessage?.message ||
-      messageContent?.deviceSentMessage?.message
-    ) {
-      messageContent =
-        messageContent.ephemeralMessage?.message ||
-        messageContent.viewOnceMessage?.message ||
-        messageContent.viewOnceMessageV2?.message ||
-        messageContent.documentWithCaptionMessage?.message ||
-        messageContent.deviceSentMessage?.message;
-    }
-
-    // Extraer texto y adjuntos del mensaje (incluyendo clics de botones interactivos)
+    // 5. Extraer texto y adjuntos del mensaje ya desenvuelto (incluyendo clics de botones interactivos)
     let texto =
       messageContent.conversation ||
       messageContent.extendedTextMessage?.text ||
@@ -1284,6 +1367,7 @@ export class BaileysService {
     }
 
     // 4. Envío garantizado del mensaje en formato texto estándar con timeout anti-bloqueo
+    this.marcarEnvioBotEnCurso(targetJid);
     try {
       const sent: any = await Promise.race([
         this.socket.sendMessage(targetJid, { text: textoFinal }),
@@ -1297,6 +1381,7 @@ export class BaileysService {
           this.procesadosCache.add(sent.key.id);
           this.guardarMensajeEnStore(sent.key.id, sent.message);
         }
+      this.marcarEnvioBotEnCurso(targetJid);
       this.addDebugEvent('RESPUESTA_TEXTO_ENVIADA', { destinatario: targetJid, preview: textoFinal.slice(0, 60) });
       const textoLog = textoFinal.replace(/\r?\n/g, ' \\n ');
       console.log(`[Baileys] 🤖 Respuesta enviada a ${targetJid}: "${textoLog}"`);
@@ -1315,6 +1400,7 @@ export class BaileysService {
         const telReal = this.lidToPhoneMap.get(lidOnly);
         if (telReal) {
           const fallbackJid = `${telReal}@s.whatsapp.net`;
+          this.marcarEnvioBotEnCurso(fallbackJid);
           try {
             console.log(`[Baileys] 🔄 Reintentando envío a través de JID telefónico: ${fallbackJid}`);
             const sentFallback = await this.socket.sendMessage(fallbackJid, { text: textoFinal });
@@ -1323,6 +1409,7 @@ export class BaileysService {
               this.procesadosCache.add(sentFallback.key.id);
               this.guardarMensajeEnStore(sentFallback.key.id, sentFallback.message);
             }
+            this.marcarEnvioBotEnCurso(fallbackJid);
             this.addDebugEvent('RESPUESTA_FALLBACK_ENVIADA', { destinatario: fallbackJid });
             const textoLogFallback = textoFinal.replace(/\r?\n/g, ' \\n ');
             console.log(`[Baileys] 🤖 Respuesta enviada por fallback telefónico a ${fallbackJid}: "${textoLogFallback}"`);
