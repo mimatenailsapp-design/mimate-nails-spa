@@ -405,12 +405,20 @@ app.get(['/api/debug/whatsapp', '/api/baileys/status', '/api/baileys/diagnostico
       tieneQr: estado.tieneQr,
       qr: estado.qr,
       usuarioConectado: estado.usuarioConectado,
+      wsAbierto: estado.wsAbierto,
+      ultimoPingOkHaceSeg: estado.ultimoPingOkHaceSeg,
+      ultimoEventoHaceSeg: estado.ultimoEventoHaceSeg,
+      uptimeConexionSeg: estado.uptimeConexionSeg,
       proveedor: 'baileys',
       baileys: {
         status: estado.status,
         tieneQr: estado.tieneQr,
         qr: estado.qr,
         usuarioConectado: estado.usuarioConectado,
+        wsAbierto: estado.wsAbierto,
+        ultimoPingOkHaceSeg: estado.ultimoPingOkHaceSeg,
+        ultimoEventoHaceSeg: estado.ultimoEventoHaceSeg,
+        uptimeConexionSeg: estado.uptimeConexionSeg,
       },
     });
   }
@@ -418,6 +426,9 @@ app.get(['/api/debug/whatsapp', '/api/baileys/status', '/api/baileys/diagnostico
   return res.json({
     status: estado.status,
     tieneQr: estado.tieneQr,
+    wsAbierto: estado.wsAbierto,
+    ultimoPingOkHaceSeg: estado.ultimoPingOkHaceSeg,
+    uptimeConexionSeg: estado.uptimeConexionSeg,
     proveedor: 'baileys',
   });
 });
@@ -818,6 +829,7 @@ app.patch('/api/complejos/:id', requireAdminAuth, async (req: Request, res: Resp
     if (error) throw error;
     spaBootstrapCache = null;
     spaConfigCache = null;
+    BookingService.invalidarCacheComplejos();
     res.json(sanitizarComplejoPublico(data));
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -930,6 +942,7 @@ app.patch('/api/spa/config', requireAdminAuth, async (req: Request, res: Respons
     // Invalidar caché en memoria tras guardar cambios
     spaBootstrapCache = null;
     spaConfigCache = null;
+    BookingService.invalidarCacheComplejos();
 
     const porcResult = Number(data.porcentaje_anticipo_minimo) || 0;
     const finalMontoFijo = getMontoAnticipoFijo(data);
@@ -2993,13 +3006,18 @@ app.use((err: any, req: Request, res: Response, _next: any) => {
 });
 
 // Iniciar Servidor
-app.listen(PORT, async () => {
+const server = app.listen(PORT, async () => {
   console.log(`🚀 Servidor ejecutándose en http://localhost:${PORT}`);
   console.log(`📲 Vinculación de WhatsApp (QR) disponible en: http://localhost:${PORT}/qr`);
   console.log(`💬 Simulador del Bot listo en: POST http://localhost:${PORT}/api/bot/simulate`);
   console.log(`⏰ Cron Recordatorios listo en: POST http://localhost:${PORT}/api/cron/recordatorios`);
 
   await sincronizarPreciosCitasDiciembre();
+
+  // Breve margen en Render durante rolling deploys para evitar colisión inmediata con el contenedor saliente
+  if (process.env.RENDER) {
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+  }
 
   // Inicializar Baileys como proveedor único y exclusivo de WhatsApp
   try {
@@ -3023,6 +3041,19 @@ app.listen(PORT, async () => {
     fetch('https://mimate-nails-api.onrender.com/api/baileys/diagnostico').catch(() => {});
   }, 4 * 60 * 1000);
 });
+
+// Apagado limpio durante deploys/reinicios de Render para soltar la sesión sin generar choques 440
+const apagarLimpiamente = async (senal: string) => {
+  console.log(`🛑 Señal ${senal} recibida. Cerrando WebSocket de WhatsApp limpiamente sin reconectar...`);
+  try {
+    await BaileysService.detenerPorApagado();
+  } catch {}
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+};
+
+process.once('SIGTERM', () => void apagarLimpiamente('SIGTERM'));
+process.once('SIGINT', () => void apagarLimpiamente('SIGINT'));
 
 // Manejo seguro de excepciones no controladas para evitar caídas del proceso
 process.on('unhandledRejection', (reason) => {

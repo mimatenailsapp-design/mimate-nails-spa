@@ -43,7 +43,12 @@ export function getMontoAnticipoFijo(complejo: any): number {
     const num = Number(raw.split('|')[0]);
     if (!isNaN(num) && num > 0) return num;
   }
-  if (complejo?.whatsapp_token && typeof complejo.whatsapp_token === 'string') {
+  if (
+    complejo?.whatsapp_token &&
+    typeof complejo.whatsapp_token === 'string' &&
+    complejo.whatsapp_token.length <= 500 &&
+    !complejo.whatsapp_token.includes('"creds.json"')
+  ) {
     try {
       if (complejo.whatsapp_token.startsWith('{')) {
         const parsed = JSON.parse(complejo.whatsapp_token);
@@ -352,13 +357,30 @@ export function extraerDigitosLid(valor?: string | null): string {
 }
 
 export class BookingService {
+  private static cacheComplejos: { data: Complejo[]; expiraEn: number } | null = null;
+
+  static invalidarCacheComplejos(): void {
+    this.cacheComplejos = null;
+  }
+
   /**
-   * Obtiene todos los complejos registrados (Multi-empresa)
+   * Obtiene todos los complejos registrados (Multi-empresa) con caché ligera en memoria (30s)
+   * y sin arrastrar el bundle pesado de sesión Baileys.
    */
-  static async getComplejos(): Promise<Complejo[]> {
+  static async getComplejos(forzarRefresco: boolean = false): Promise<Complejo[]> {
+    if (!forzarRefresco && this.cacheComplejos && Date.now() < this.cacheComplejos.expiraEn) {
+      return this.cacheComplejos.data;
+    }
     const { data, error } = await supabase.from('complejos').select('*').order('nombre');
     if (error) throw error;
-    return data || [];
+    const limpios = (data || []).map((c: any) => {
+      if (typeof c?.whatsapp_token === 'string' && c.whatsapp_token.includes('"creds.json"')) {
+        return { ...c, whatsapp_token: undefined };
+      }
+      return c;
+    });
+    this.cacheComplejos = { data: limpios, expiraEn: Date.now() + 30_000 };
+    return limpios;
   }
 
   /**
