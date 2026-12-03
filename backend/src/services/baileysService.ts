@@ -517,6 +517,54 @@ export class BaileysService {
    * Respalda automáticamente los archivos de sesión en Supabase de forma serializada y controlada
    */
   private static debounceGuardado: NodeJS.Timeout | null = null;
+  private static ultimoLogRespaldoMs = 0;
+  private static ultimaCantidadArchivosRespaldo = -1;
+  private static fallosDescifradoPorJid = new Map<string, { count: number; ultimoMs: number }>();
+  private static ultimoResetSesionJid = new Map<string, number>();
+
+  /**
+   * Auto-repara una sesión Signal corrupta (Bad MAC / No matching sessions) eliminando únicamente
+   * los archivos `session-<usuario>*.json` de ese JID para forzar renegociación limpia de PreKeys.
+   */
+  private static async repararSesionCorruptaJid(rawJid: string): Promise<void> {
+    try {
+      const jidNorm = jidNormalizedUser(rawJid);
+      const userPart = jidNorm.split('@')[0]?.replace(/\D/g, '');
+      if (!userPart || userPart.length < 8) return;
+
+      const ahora = Date.now();
+      const ultimoReset = this.ultimoResetSesionJid.get(userPart) || 0;
+      if (ahora - ultimoReset < 2 * 60 * 1000) return; // Cooldown 2 min por JID
+      this.ultimoResetSesionJid.set(userPart, ahora);
+
+      const authDir = path.join(process.cwd(), 'baileys_auth_info');
+      if (!fs.existsSync(authDir)) return;
+
+      const files = await fs.promises.readdir(authDir);
+      let eliminados = 0;
+      for (const f of files) {
+        if (f.startsWith(`session-${userPart}.`) || f.startsWith(`session-${userPart}_`)) {
+          try {
+            await fs.promises.unlink(path.join(authDir, f));
+            eliminados++;
+          } catch {}
+        }
+      }
+
+      if (eliminados > 0) {
+        console.warn(`[Baileys] 🔧 Auto-reparación Signal: eliminados ${eliminados} archivo(s) corruptos (Bad MAC) de ${jidNorm}.`);
+        this.respaldarSesionEnSupabase(authDir);
+      }
+
+      // Intentar renegociar sesión limpia de inmediato si el socket está abierto
+      try {
+        await (this.socket as any)?.assertSessions?.([jidNorm], true);
+      } catch {}
+    } catch (err) {
+      console.warn('[Baileys] Error en auto-reparación de sesión corrupta:', err);
+    }
+  }
+
   private static respaldarSesionEnSupabase(authDir: string, inmediato: boolean = false): void {
     if (this.isShuttingDown) return;
     if (this.debounceGuardado) clearTimeout(this.debounceGuardado);
@@ -558,7 +606,13 @@ export class BaileysService {
             .from('complejos')
             .update({ whatsapp_token: serialized })
             .eq('id', complejoId);
-          console.log(`💾 Sesión de WhatsApp respaldada permanentemente en Supabase (${Object.keys(bundle).length} archivos).`);
+          const totalArchivos = Object.keys(bundle).length;
+          const ahora = Date.now();
+          if (totalArchivos !== this.ultimaCantidadArchivosRespaldo || ahora - this.ultimoLogRespaldoMs > 5 * 60 * 1000) {
+            this.ultimaCantidadArchivosRespaldo = totalArchivos;
+            this.ultimoLogRespaldoMs = ahora;
+            console.log(`💾 Sesión de WhatsApp respaldada permanentemente en Supabase (${totalArchivos} archivos).`);
+          }
         }
       } catch (err) {
         console.error('Error respaldando sesión en Supabase:', err);
@@ -576,7 +630,7 @@ export class BaileysService {
     } else {
       this.debounceGuardado = setTimeout(() => {
         void ejecutarRespaldo();
-      }, 2000);
+      }, 15000);
     }
   }
 
@@ -681,9 +735,18 @@ export class BaileysService {
       this.fallosPingConsecutivos = 0;
       this.contadorLatidos = 0;
 
+      // Bloquear solicitudes PeerDataOperation (PLACEHOLDER_MESSAGE_RESEND) hacia el celular principal
+      // para evitar tormentas infinitas cada 5s (Bad MAC) y avisos de "Sincronizando con WhatsApp en Windows"
+      const noopPlaceholderCache = {
+        get: <T>(_key: string): T | undefined => true as unknown as T,
+        set: (): void => {},
+        del: (): void => {},
+        flushAll: (): void => {},
+      };
+
       // Blindaje 24/7:
       // - markOnlineOnConnect: true asegura que WhatsApp enrute mensajes entrantes al bot (sin marcar como leídos ni ticks azules)
-      // - Sin noopPlaceholderCache para que Baileys recupere automáticamente mensajes @lid con No session record
+      // - noopPlaceholderCache evita bucles infinitos cada 5s de PLACEHOLDER_MESSAGE_RESEND contra el celular principal
       // - fireInitQueries: false evita bloqueos/timeouts 408 de fetchBlocklist; el router se activa explícitamente en 'open'
       const currentSocket = makeWASocket({
         version,
@@ -694,6 +757,7 @@ export class BaileysService {
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => false,
         markOnlineOnConnect: true,
+        placeholderResendCache: noopPlaceholderCache,
         shouldIgnoreJid: (jid) =>
           !jid ? false : Boolean(isJidBroadcast(jid) || isJidGroup(jid) || jid.endsWith('@newsletter') || jid.includes('@broadcast')),
         generateHighQualityLinkPreview: true,
@@ -977,13 +1041,33 @@ export class BaileysService {
     });
 
     if (!m.message || !m.key) {
-      // Si es un eco antiguo emitido por una instancia previa de Baileys (3EB0...), acusar recibo para limpiarlo de la cola
-      if (m.messageStubType === 2 && m.key?.fromMe && m.key?.id?.startsWith('3EB0') && rawJid) {
-        this.socket.sendReceipt(rawJid, undefined, [m.key.id], 'sender' as any).catch(() => {});
-      } else if (rawJid && !isJidGroup(rawJid) && !isJidBroadcast(rawJid) && !rawJid.endsWith('@newsletter')) {
-        console.warn(
-          `[Baileys] ⚠️ Mensaje entrante sin cuerpo descifrado de ${rawJid} (fromMe=${Boolean(m.key?.fromMe)}, stubType=${m.messageStubType}, params=${JSON.stringify(m.messageStubParameters || [])})`
-        );
+      if (m.messageStubType === 2 && rawJid && !isJidGroup(rawJid) && !isJidBroadcast(rawJid) && !rawJid.endsWith('@newsletter')) {
+        const paramsStr = JSON.stringify(m.messageStubParameters || []);
+        // Acusar recibo a ecos fromMe no descifrables para limpiarlos de la cola de WhatsApp
+        if (m.key?.fromMe && m.key?.id) {
+          this.socket.sendReceipt(rawJid, undefined, [m.key.id], 'sender' as any).catch(() => {});
+        } else {
+          console.warn(
+            `[Baileys] ⚠️ Mensaje entrante sin cuerpo descifrado de ${rawJid} (stubType=2, params=${paramsStr})`
+          );
+        }
+
+        // Si la sesión Signal de este JID está corrupta (Bad MAC / No matching sessions) repetidamente, auto-repararla
+        if (
+          paramsStr.includes('No matching sessions') ||
+          paramsStr.includes('Bad MAC') ||
+          paramsStr.includes('No session record')
+        ) {
+          const claveFallo = jidNormalizedUser(rawJid);
+          const ahora = Date.now();
+          const prev = this.fallosDescifradoPorJid.get(claveFallo);
+          const count = prev && ahora - prev.ultimoMs < 60_000 ? prev.count + 1 : 1;
+          this.fallosDescifradoPorJid.set(claveFallo, { count, ultimoMs: ahora });
+          if (count >= 2) {
+            this.fallosDescifradoPorJid.delete(claveFallo);
+            void this.repararSesionCorruptaJid(rawJid);
+          }
+        }
       }
       return;
     }
