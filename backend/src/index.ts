@@ -23,6 +23,7 @@ import {
   extraerDigitosLid,
   obtenerNombreRealManicurista,
   formatearFechaHora12h,
+  COMPLEJO_COLUMNS_SIN_TOKEN,
 } from './services/bookingService.js';
 import { AIReceptionistService } from './services/aiReceptionistService.js';
 import { BotExclusionsService } from './services/botExclusionsService.js';
@@ -823,7 +824,7 @@ app.patch('/api/complejos/:id', requireAdminAuth, async (req: Request, res: Resp
       .from('complejos')
       .update(req.body)
       .eq('id', id)
-      .select()
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
       .single();
 
     if (error) throw error;
@@ -845,7 +846,7 @@ app.get('/api/spa/config', async (req: Request, res: Response) => {
 
     const { data: complejo, error } = await supabase
       .from('complejos')
-      .select('*')
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
       .eq('slug', 'mimate-nails')
       .maybeSingle();
 
@@ -908,7 +909,11 @@ app.patch('/api/spa/config', requireAdminAuth, async (req: Request, res: Respons
     if (titularCuenta !== undefined) updateData.titular_cuenta = getTitularLimpio(String(titularCuenta).trim());
 
     // Obtener complejo actual para preservar llave o monto si no vienen
-    const { data: compActual } = await supabase.from('complejos').select('*').eq('slug', 'mimate-nails').maybeSingle();
+    const { data: compActual } = await supabase
+      .from('complejos')
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
+      .eq('slug', 'mimate-nails')
+      .maybeSingle();
     const llaveVal = llaveNumero !== undefined ? String(llaveNumero).trim() : (getLlaveNumero(compActual) || '');
 
     // Persistir monto y llave en whatsapp_phone_number_id (VARCHAR(100) que NO es sobreescrito por Baileys)
@@ -934,7 +939,7 @@ app.patch('/api/spa/config', requireAdminAuth, async (req: Request, res: Respons
       .from('complejos')
       .update(updateData)
       .eq('slug', 'mimate-nails')
-      .select()
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
       .single();
 
     if (error) throw error;
@@ -1614,7 +1619,7 @@ app.patch('/api/reservas/:id/aprobar-anticipo', requireAdminAuth, async (req: Re
   try {
     const { data: reserva, error: errRes } = await supabase
       .from('reservas')
-      .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+      .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
       .eq('id', id)
       .single();
 
@@ -1702,7 +1707,7 @@ app.patch('/api/reservas/:id/rechazar-anticipo', requireAdminAuth, async (req: R
   try {
     const { data: reserva, error: errRes } = await supabase
       .from('reservas')
-      .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+      .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
       .eq('id', id)
       .single();
 
@@ -2067,11 +2072,13 @@ app.get('/api/spa/info', async (req: Request, res: Response) => {
       return res.json(spaBootstrapCache.data);
     }
 
-    let { data: complejo } = await supabase
+    const { data: complejoDb } = await supabase
       .from('complejos')
-      .select('*')
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
       .eq('slug', 'mimate-nails')
       .maybeSingle();
+
+    let complejo: any = complejoDb;
 
     if (!complejo) {
       complejo = await BookingService.crearComplejo({
@@ -2419,7 +2426,7 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
   try {
     const { data: complejo } = await supabase
       .from('complejos')
-      .select('*')
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
       .eq('slug', 'mimate-nails')
       .maybeSingle();
 
@@ -2893,7 +2900,7 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
       const envioPromise = enviarMensajeWhatsApp(
         cleanPhone,
         voucherWhatsApp,
-        complejo?.whatsapp_token,
+        undefined,
         complejo?.whatsapp_phone_number_id
       ).catch((e: any) => {
         console.warn('No se pudo enviar WhatsApp inmediato:', e?.message || e);

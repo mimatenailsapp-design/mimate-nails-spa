@@ -1,4 +1,4 @@
-import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, enriquecerCancha, esIdentificadorLid, extraerDigitosLid, obtenerNombreRealManicurista, formatearHora12h, formatearFechaHora12h } from '../services/bookingService.js';
+import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, enriquecerCancha, esIdentificadorLid, extraerDigitosLid, obtenerNombreRealManicurista, formatearHora12h, formatearFechaHora12h, COMPLEJO_COLUMNS_SIN_TOKEN } from '../services/bookingService.js';
 import { ReceiptVerificationService } from '../services/receiptVerificationService.js';
 import { AIReceptionistService, CitaActivaResumen, ContextoClientaCitas } from '../services/aiReceptionistService.js';
 import { NLUIntentService } from '../services/nluIntentService.js';
@@ -2334,7 +2334,7 @@ export class WhatsAppFlow {
     if (idDirecto) {
       const { data } = await supabase
         .from('reservas')
-        .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+        .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
         .eq('id', idDirecto)
         .maybeSingle();
       reserva = data;
@@ -2373,7 +2373,7 @@ export class WhatsAppFlow {
       if (clienteIds.length > 0) {
         const { data: proxReservas } = await supabase
           .from('reservas')
-          .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+          .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
           .in('cliente_id', clienteIds)
           .eq('canchas.complejo_id', complejo.id)
           .neq('estado', 'cancelada')
@@ -2386,7 +2386,7 @@ export class WhatsAppFlow {
         } else {
           const { data: altReservas } = await supabase
             .from('reservas')
-            .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+            .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
             .in('cliente_id', clienteIds)
             .neq('estado', 'cancelada')
             .gte('fecha_inicio', new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString())

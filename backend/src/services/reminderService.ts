@@ -1,6 +1,6 @@
 import { supabase } from '../config/supabase.js';
 import { BaileysService } from './baileysService.js';
-import { requiereAnticipoParaFecha, obtenerNombreRealManicurista, formatearFechaHora12h } from './bookingService.js';
+import { requiereAnticipoParaFecha, obtenerNombreRealManicurista, formatearFechaHora12h, COMPLEJO_COLUMNS_SIN_TOKEN } from './bookingService.js';
 
 export class ReminderService {
   /**
@@ -90,7 +90,7 @@ export class ReminderService {
 
     const { data: reservas, error } = await supabase
       .from('reservas')
-      .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+      .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
       .eq('estado', 'confirmada')
       .gte('fecha_inicio', desdeIso)
       .lte('fecha_inicio', hastaIso);
@@ -281,7 +281,7 @@ export class ReminderService {
 
     const { data: reservas, error } = await supabase
       .from('reservas')
-      .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+      .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
       .eq('estado', 'confirmada')
       .gte('fecha_inicio', desdeIso)
       .lte('fecha_inicio', hastaIso);

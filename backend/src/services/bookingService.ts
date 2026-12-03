@@ -1,4 +1,12 @@
 import { supabase } from '../config/supabase.js';
+
+/**
+ * Columnas operativas de `complejos` excluyendo `whatsapp_token` (que guarda el JSON
+ * pesado de la sesión Baileys). Evita descargar cientos de KB repetidos en cada query
+ * y reduce drásticamente el Egress de Supabase.
+ */
+export const COMPLEJO_COLUMNS_SIN_TOKEN =
+  'id, slug, nombre, tipo_negocio, direccion, ciudad, telefono_whatsapp, whatsapp_phone_number_id, hora_apertura, hora_cierre, duracion_turno_minutos, nequi_numero, daviplata_numero, titular_cuenta, porcentaje_anticipo_minimo, creado_en, actualizado_en';
 import { BaileysService } from './baileysService.js';
 import { notificarCambioReservas } from './realtimeService.js';
 
@@ -371,14 +379,12 @@ export class BookingService {
     if (!forzarRefresco && this.cacheComplejos && Date.now() < this.cacheComplejos.expiraEn) {
       return this.cacheComplejos.data;
     }
-    const { data, error } = await supabase.from('complejos').select('*').order('nombre');
+    const { data, error } = await supabase
+      .from('complejos')
+      .select(COMPLEJO_COLUMNS_SIN_TOKEN)
+      .order('nombre');
     if (error) throw error;
-    const limpios = (data || []).map((c: any) => {
-      if (typeof c?.whatsapp_token === 'string' && c.whatsapp_token.includes('"creds.json"')) {
-        return { ...c, whatsapp_token: undefined };
-      }
-      return c;
-    });
+    const limpios = (data || []) as Complejo[];
     this.cacheComplejos = { data: limpios, expiraEn: Date.now() + 30_000 };
     return limpios;
   }
@@ -388,7 +394,7 @@ export class BookingService {
    */
   static async getComplejo(identificador: string): Promise<Complejo | null> {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identificador);
-    let query = supabase.from('complejos').select('*');
+    let query = supabase.from('complejos').select(COMPLEJO_COLUMNS_SIN_TOKEN);
     if (isUuid) {
       query = query.eq('id', identificador);
     } else {
@@ -396,7 +402,7 @@ export class BookingService {
     }
     const { data, error } = await query.maybeSingle();
     if (error) throw error;
-    return data;
+    return data as Complejo | null;
   }
 
   /**
@@ -406,20 +412,20 @@ export class BookingService {
     if (phoneId) {
       const { data } = await supabase
         .from('complejos')
-        .select('*')
+        .select(COMPLEJO_COLUMNS_SIN_TOKEN)
         .eq('whatsapp_phone_number_id', phoneId)
         .maybeSingle();
-      if (data) return data;
+      if (data) return data as Complejo;
     }
 
     if (displayPhone) {
       const limpio = displayPhone.replace(/\D/g, '');
       const { data } = await supabase
         .from('complejos')
-        .select('*')
+        .select(COMPLEJO_COLUMNS_SIN_TOKEN)
         .ilike('telefono_whatsapp', `%${limpio}%`)
         .maybeSingle();
-      if (data) return data;
+      if (data) return data as Complejo;
     }
 
     // Si no coincide o es demo, retornar el primer complejo registrado
@@ -437,21 +443,21 @@ export class BookingService {
       const { data, error } = await supabase
         .from('complejos')
         .insert(datos)
-        .select()
+        .select(COMPLEJO_COLUMNS_SIN_TOKEN)
         .single();
 
       if (error) throw error;
-      return data;
+      return data as Complejo;
     } catch (err: any) {
       if (err.message?.includes('tipo_negocio')) {
         const { tipo_negocio, ...resto } = datos;
         const { data, error } = await supabase
           .from('complejos')
           .insert(resto)
-          .select()
+          .select(COMPLEJO_COLUMNS_SIN_TOKEN)
           .single();
         if (error) throw error;
-        return { ...data, tipo_negocio: tipo_negocio || 'deportes' };
+        return { ...(data as Complejo), tipo_negocio: tipo_negocio || 'deportes' };
       }
       throw err;
     }
@@ -837,7 +843,7 @@ export class BookingService {
     try {
       const { data: expiradas } = await supabase
         .from('reservas')
-        .select('*, canchas!inner(*, complejos!inner(*)), clientes(*)')
+        .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
         .eq('estado', 'pendiente_pago')
         .not('expiracion_reserva', 'is', null)
         .lt('expiracion_reserva', ahora);
