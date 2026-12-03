@@ -3021,9 +3021,11 @@ const server = app.listen(PORT, async () => {
 
   await sincronizarPreciosCitasDiciembre();
 
-  // Breve margen en Render durante rolling deploys para evitar colisión inmediata con el contenedor saliente
+  // Margen en Render durante rolling deploys: el puerto HTTP ya está abierto, Render envía SIGTERM
+  // al contenedor saliente para que cierre su WebSocket y guarde llaves Signal antes de abrir el nuevo.
   if (process.env.RENDER) {
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+    console.log('⏳ [Render] Esperando 18s de relevo limpio antes de abrir sesión WhatsApp...');
+    await new Promise((resolve) => setTimeout(resolve, 18000));
   }
 
   // Inicializar Baileys como proveedor único y exclusivo de WhatsApp

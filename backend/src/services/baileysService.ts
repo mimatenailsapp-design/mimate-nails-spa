@@ -193,6 +193,7 @@ export class BaileysService {
    * Apagado controlado al recibir SIGTERM/SIGINT en Render para no competir con el nuevo contenedor.
    */
   public static async detenerPorApagado(): Promise<void> {
+    const estabaConectado = this.statusConexion === 'CONECTADO';
     this.isShuttingDown = true;
     this.respaldoPendiente = false;
     if (this.debounceGuardado) {
@@ -213,6 +214,36 @@ export class BaileysService {
     }
     this.statusConexion = 'DESCONECTADO';
     this.limpiarSocketPrevio('Apagado controlado del contenedor (SIGTERM)');
+
+    // Si este contenedor era el dueño activo de la sesión, guardar llaves Signal finales antes de salir
+    if (estabaConectado) {
+      try {
+        const authDir = path.join(process.cwd(), 'baileys_auth_info');
+        const credsPath = path.join(authDir, 'creds.json');
+        if (fs.existsSync(credsPath)) {
+          const files = await fs.promises.readdir(authDir);
+          const bundle: Record<string, string> = {};
+          for (const f of files) {
+            if (!this.esArchivoSesionRelevante(f)) continue;
+            const filePath = path.join(authDir, f);
+            try {
+              const stat = await fs.promises.stat(filePath);
+              if (stat.isFile()) {
+                bundle[f] = await fs.promises.readFile(filePath, 'utf-8');
+              }
+            } catch {}
+          }
+          const complejoId = this.complejoIdCache;
+          if (complejoId && Object.keys(bundle).length > 0) {
+            await Promise.race([
+              supabase.from('complejos').update({ whatsapp_token: JSON.stringify(bundle) }).eq('id', complejoId),
+              this.delay(2500),
+            ]);
+            console.log(`💾 [SIGTERM] Respaldo final de sesión guardado en Supabase (${Object.keys(bundle).length} archivos).`);
+          }
+        }
+      } catch {}
+    }
   }
 
   // Mapeo oficial verificado directamente por los servidores de WhatsApp (onWhatsApp) y dispositivos autorizados
