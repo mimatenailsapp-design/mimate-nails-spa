@@ -1774,6 +1774,48 @@ export class WhatsAppFlow {
           titularLimpio
         );
 
+        // -1. FALLO TÉCNICO DEL SERVICIO IA (timeout / red): NUNCA rechazar a la clienta; proteger cupo y derivar a revisión manual
+        if (analisis.error_servicio_ia) {
+          const { data: resActual } = await supabase
+            .from('reservas')
+            .select('notas')
+            .eq('id', session.reservaId)
+            .maybeSingle();
+
+          await supabase
+            .from('reservas')
+            .update({
+              expiracion_reserva: null,
+              notas: anexarNotaReserva(
+                resActual?.notas,
+                `[COMPROBANTE_RECIBIDO] [REVISION_MANUAL_IA_NO_DISPONIBLE] ${analisis.explicacion}`
+              ),
+            })
+            .eq('id', session.reservaId);
+
+          await supabase
+            .from('pagos_anticipos')
+            .insert({
+              reserva_id: session.reservaId,
+              metodo: 'nequi',
+              monto: anticipoRequerido,
+              referencia_transaccion: `WA_MANUAL_${Date.now()}`,
+              estado: 'pendiente',
+              comprobante_url: mediaId,
+              revisado_por: 'PENDIENTE_ADMIN',
+              notas_admin: analisis.explicacion,
+            });
+
+          notificarCambioReservas('UPDATE', { id: session.reservaId });
+
+          return {
+            texto:
+              `📸 *¡Recibimos tu comprobante de pago!* 💕\n\n` +
+              `⏳ En este momento la validación automática está tardando más de lo habitual, pero *tu turno ya quedó apartado y protegido* (sin expiración).\n\n` +
+              `👩‍💼 Una encargada del spa verificará el abono y te confirmará por este chat en breves minutos. ¡No vuelvas a transferir! ✨`,
+          };
+        }
+
         // 0. VERIFICAR QUE SEA UN COMPROBANTE BANCARIO (NO UNA FOTO CUALQUIERA)
         if (analisis.es_comprobante_bancario === false) {
           return {
@@ -2082,6 +2124,56 @@ export class WhatsAppFlow {
         cuentasOficiales,
         titularLimpio
       );
+
+      // CASO 2.0: FALLO TÉCNICO DE LA IA (timeout / servicio no disponible)
+      // NUNCA responder "Cuenta no válida" -> proteger el turno y pasar a revisión manual
+      if (analisis.error_servicio_ia) {
+        const updatePayload: Record<string, any> = {
+          expiracion_reserva: null,
+          notas: anexarNotaReserva(
+            reservaTarget.notas,
+            `[COMPROBANTE_RECIBIDO] [REVISION_MANUAL_IA_NO_DISPONIBLE] ${analisis.explicacion}`
+          ),
+        };
+        if (esRecienExpirada) {
+          updatePayload.estado = 'pendiente_pago';
+        }
+
+        const { error: errUpdIa } = await supabase
+          .from('reservas')
+          .update(updatePayload)
+          .eq('id', reservaTarget.id);
+
+        if (errUpdIa) {
+          console.error('[RECEPCION_COMPROBANTE] Error protegiendo reserva tras timeout IA:', errUpdIa.message);
+        }
+
+        const { error: errPagoIa } = await supabase
+          .from('pagos_anticipos')
+          .insert({
+            reserva_id: reservaTarget.id,
+            metodo: 'transferencia_bancaria',
+            monto: anticipoRequerido,
+            referencia_transaccion: `WA_MANUAL_${Date.now()}`,
+            estado: 'pendiente',
+            comprobante_url: mediaId,
+            notas_admin: analisis.explicacion,
+            revisado_por: 'PENDIENTE_ADMIN',
+          });
+
+        if (errPagoIa) {
+          console.error('[RECEPCION_COMPROBANTE] Error registrando pago pendiente tras timeout IA:', errPagoIa.message);
+        }
+
+        notificarCambioReservas('UPDATE', { id: reservaTarget.id });
+
+        return {
+          texto:
+            `📸 *¡Recibimos tu comprobante de pago!* 💕\n\n` +
+            `⏳ En este momento la validación automática está tardando más de lo habitual, pero *tu turno ya quedó apartado y protegido* (sin expiración).\n\n` +
+            `👩‍💼 Una encargada del spa verificará el abono y te confirmará por este chat en breves minutos. ¡No vuelvas a transferir! ✨`,
+        };
+      }
 
       // CASO 2.1: NO ES UN COMPROBANTE BANCARIO (selfie, sticker, uña, forro, meme, etc.)
       if (analisis.es_comprobante_bancario === false) {

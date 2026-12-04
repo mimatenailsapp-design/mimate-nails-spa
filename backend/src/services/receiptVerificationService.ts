@@ -8,6 +8,7 @@ export interface ResultadoVerificacionIA {
   monto_coincide?: boolean;
   es_valido: boolean;
   es_sospechoso_fraude: boolean;
+  error_servicio_ia?: boolean;
   monto_detectado?: number;
   referencia_detectada?: string;
   destinatario_detectado?: string;
@@ -141,7 +142,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
         )
       ).slice(0, 2);
 
-      const BUDGET_TOTAL_MS = 20000;
+      const BUDGET_TOTAL_MS = 28000;
       const inicioMs = Date.now();
       let response: any = null;
       let ultimoError: any = null;
@@ -149,11 +150,11 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
 
       for (const modelo of modelosDisponibles) {
         const tiempoRestanteMs = BUDGET_TOTAL_MS - (Date.now() - inicioMs);
-        if (tiempoRestanteMs < 1500) {
-          console.warn('⚠️ Presupuesto total de 20s agotado al auditar comprobante con Gemini.');
+        if (tiempoRestanteMs < 2000) {
+          console.warn('⚠️ Presupuesto total de 28s agotado al auditar comprobante con Gemini.');
           break;
         }
-        const timeoutIntentoMs = Math.min(12000, tiempoRestanteMs);
+        const timeoutIntentoMs = Math.min(15000, tiempoRestanteMs);
         try {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent?key=${apiKey}`;
           response = await axios.post(
@@ -286,14 +287,13 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
       };
     } catch (err: any) {
       console.error('Error llamando a Gemini Flash Vision:', err.response?.data || err.message);
+      // Nunca marcar cuenta/fecha/monto como false cuando el fallo fue del servicio IA (evita falsos rechazos "Cuenta no válida")
       return {
         es_valido: false,
-        cuenta_coincide: false,
-        fecha_coincide: false,
-        monto_coincide: false,
         es_sospechoso_fraude: false,
-        indicios_fraude: ['Fallo en servicio de visión IA'],
-        explicacion: 'No se pudo procesar la imagen automáticamente. Se deriva al visor web.',
+        error_servicio_ia: true,
+        indicios_fraude: [],
+        explicacion: 'El servicio de verificación automática de imágenes no respondió a tiempo. Se deriva a revisión manual.',
         confianza: 'BAJA',
       };
     }
