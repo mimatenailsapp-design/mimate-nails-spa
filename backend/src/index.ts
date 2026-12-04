@@ -3048,11 +3048,15 @@ const server = app.listen(PORT, async () => {
     await new Promise((resolve) => setTimeout(resolve, 18000));
   }
 
-  // Inicializar Baileys como proveedor único y exclusivo de WhatsApp
-  try {
-    await BaileysService.iniciar();
-  } catch (baileysErr) {
-    console.error('❌ Error iniciando servicio de Baileys:', baileysErr);
+  // Inicializar Baileys (puede desactivarse en local con DISABLE_BAILEYS=true para no chocar con producción)
+  if (process.env.DISABLE_BAILEYS === 'true') {
+    console.log('⚠️ [Baileys] Desactivado explícitamente por DISABLE_BAILEYS=true (modo seguro local).');
+  } else {
+    try {
+      await BaileysService.iniciar();
+    } catch (baileysErr) {
+      console.error('❌ Error iniciando servicio de Baileys:', baileysErr);
+    }
   }
 
   // Tarea periódica única (candado compartido con /api/cron/recordatorios; expiraciones cada 15 min)
@@ -3063,31 +3067,31 @@ const server = app.listen(PORT, async () => {
       console.error('Error en tarea programada:', e);
     }
   }, 5 * 60 * 1000);
-
-  // Keep-alive anti-suspensión para Render (ping externo cada 4 minutos)
-  setInterval(() => {
-    fetch('https://mimate-nails-api.onrender.com/api/baileys/diagnostico').catch(() => {});
-  }, 4 * 60 * 1000);
 });
 
-// Apagado limpio durante deploys/reinicios de Render para soltar la sesión sin generar choques 440
-const apagarLimpiamente = async (senal: string) => {
-  console.log(`🛑 Señal ${senal} recibida. Cerrando WebSocket de WhatsApp limpiamente sin reconectar...`);
+// Apagado limpio durante deploys/reinicios o fallos fatales: cierra socket y libera el lease de instancia única
+let apagandoProceso = false;
+const apagarLimpiamente = async (senal: string, exitCode: number = 0) => {
+  if (apagandoProceso) return;
+  apagandoProceso = true;
+  console.log(`🛑 Señal ${senal} recibida. Cerrando WebSocket de WhatsApp y liberando candado de instancia...`);
   try {
     await BaileysService.detenerPorApagado();
   } catch {}
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref();
+  server.close(() => process.exit(exitCode));
+  setTimeout(() => process.exit(exitCode), 3000).unref();
 };
 
-process.once('SIGTERM', () => void apagarLimpiamente('SIGTERM'));
-process.once('SIGINT', () => void apagarLimpiamente('SIGINT'));
+process.once('SIGTERM', () => void apagarLimpiamente('SIGTERM', 0));
+process.once('SIGINT', () => void apagarLimpiamente('SIGINT', 0));
 
-// Manejo seguro de excepciones no controladas para evitar caídas del proceso
-process.on('unhandledRejection', (reason) => {
-  console.error('⚠️ Advertencia: Unhandled Rejection detectada:', reason);
+// Ante errores fatales no controlados: registrar, soltar el candado limpiamente y reiniciar el contenedor
+process.once('unhandledRejection', (reason) => {
+  console.error('❌ Error fatal (unhandledRejection):', reason);
+  void apagarLimpiamente('UNHANDLED_REJECTION', 1);
 });
 
-process.on('uncaughtException', (error) => {
-  console.error('❌ Error no capturado (uncaughtException):', error);
+process.once('uncaughtException', (error) => {
+  console.error('❌ Error fatal (uncaughtException):', error);
+  void apagarLimpiamente('UNCAUGHT_EXCEPTION', 1);
 });

@@ -19,27 +19,31 @@ Esta guía explica paso a paso cómo desplegar en producción el sistema de cita
 
 ### A. Base de Datos en Supabase
 1. Crea un proyecto nuevo en [Supabase](https://supabase.com) llamado `mimate-nails`.
-2. Ve a **SQL Editor** y ejecuta todo el contenido de `database/mimate_schema.sql`.
-   - Creará automáticamente las tablas y las especialistas con sus turnos.
+2. Ve a **SQL Editor** y ejecuta en orden:
+   - `database/mimate_schema.sql` (tablas base y especialistas).
+   - `database/migrations/001_wa_sesiones.sql` (persistencia de sesiones y silencio humano con caché write-through).
+   - `database/migrations/002_wa_auth_and_lock.sql` (llaves `wa_auth_keys` con caché en RAM y candado de instancia única `wa_instance_lock`).
 3. Copia de **Project Settings > API**:
    - `Project URL`
    - `anon public key`
    - `service_role key`
 
-### B. Backend en Render
+### B. Backend en Render (Requisitos para operación 24/7 real)
 1. En [Render](https://render.com), crea un **New Web Service** conectado a tu repo.
 2. Configuración:
    - **Root Directory:** `backend`
    - **Build Command:** `npm install && npm run build`
    - **Start Command:** `npm start`
-   - **Instance Type:** `Free`
+   - **Instance Type recomendado para producción 24/7:** **`Starter` (siempre encendido, sin suspensión) + Persistent Disk** (o un VPS pequeño / Railway / Fly con volumen persistente).
+     - *Nota importante sobre Render `Free`:* el plan gratuito se suspende tras 15 min sin tráfico HTTP y borra el disco en cada reinicio. Ya no se usa auto-ping interno (era un parche inestable que dejaba sockets zombis). Para 24/7 real se requiere una instancia siempre encendida.
+     - *Consumo de egress en Supabase Free (5 GB/mes):* `WaAuthStateService` lee `wa_auth_keys` **una sola vez al arrancar** y sirve `keys.get` 100% desde RAM (0 egress por mensaje), escribiendo con `upsert` sin `.select()`. Con una instancia siempre encendida (menos reinicios) o disco persistente (SQLite local), el egress por sesión tiende a cero.
 3. Variables de Entorno en Render:
    - `PORT`: `3000`
    - `NODE_ENV`: `production`
    - `SUPABASE_URL`: *(Tu URL de Supabase)*
    - `SUPABASE_SERVICE_ROLE_KEY`: *(Tu service_role key)*
    - `GEMINI_API_KEY`: *(Tu API key de Google Gemini para IA y comprobantes)*
-   - `BAILEYS_WHITELIST_NUMBERS`: *(Opcional: números autorizados separados por coma para modo blindado de pruebas)*
+   - `DISABLE_BAILEYS`: *(Solo en desarrollo local: pon `true` si levantas el backend en tu PC para no competir con la sesión de producción)*
 4. Al desplegar obtendrás tu URL: `https://mimate-nails-api.onrender.com`.
 
 ### C. Vinculación de WhatsApp con Baileys (QR)
