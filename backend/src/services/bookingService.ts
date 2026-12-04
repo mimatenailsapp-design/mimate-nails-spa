@@ -1,14 +1,13 @@
 import { supabase } from '../config/supabase.js';
+import { NotificationService } from './notificationService.js';
+import { notificarCambioReservas } from './realtimeService.js';
 
 /**
- * Columnas operativas de `complejos` excluyendo `whatsapp_token` (que guarda el JSON
- * pesado de la sesión Baileys). Evita descargar cientos de KB repetidos en cada query
- * y reduce drásticamente el Egress de Supabase.
+ * Columnas operativas de `complejos` excluyendo `whatsapp_token` (respaldo histórico).
+ * Evita descargar blobs innecesarios y minimiza el egress en Supabase Free.
  */
 export const COMPLEJO_COLUMNS_SIN_TOKEN =
-  'id, slug, nombre, tipo_negocio, direccion, ciudad, telefono_whatsapp, whatsapp_phone_number_id, hora_apertura, hora_cierre, duracion_turno_minutos, nequi_numero, daviplata_numero, titular_cuenta, porcentaje_anticipo_minimo, creado_en, actualizado_en';
-import { BaileysService } from './baileysService.js';
-import { notificarCambioReservas } from './realtimeService.js';
+  'id, slug, nombre, tipo_negocio, direccion, ciudad, telefono_whatsapp, whatsapp_phone_number_id, monto_anticipo_fijo, llave_pago, hora_apertura, hora_cierre, duracion_turno_minutos, nequi_numero, daviplata_numero, titular_cuenta, porcentaje_anticipo_minimo, creado_en, actualizado_en';
 
 export interface Complejo {
   id: string;
@@ -22,6 +21,7 @@ export interface Complejo {
   whatsapp_token?: string;
   nequi_numero?: string;
   daviplata_numero?: string;
+  llave_pago?: string;
   hora_apertura?: string;
   hora_cierre?: string;
   titular_cuenta?: string;
@@ -73,9 +73,13 @@ export function getMontoAnticipoFijo(complejo: any): number {
 }
 
 /**
- * Obtiene el número o código de Llave configurado en el spa (Bre-B / Transfiya / Llaves)
+ * Obtiene el número o código de Llave configurado en el spa (Bre-B / Transfiya / Llaves).
+ * Prioriza la columna propia `llave_pago` con fallback a `whatsapp_phone_number_id` (compatibilidad).
  */
 export function getLlaveNumero(complejo: any): string {
+  if (complejo?.llave_pago && String(complejo.llave_pago).trim()) {
+    return String(complejo.llave_pago).trim();
+  }
   if (complejo?.whatsapp_phone_number_id) {
     const raw = String(complejo.whatsapp_phone_number_id).trim();
     if (raw.startsWith('{')) {
@@ -605,7 +609,7 @@ export class BookingService {
       }
 
       await supabase.from('clientes').delete().eq('id', legacyLidRow.id);
-      if (oldLid) BaileysService.lidToPhoneMap.set(oldLid, cleanPhone);
+      if (oldLid) NotificationService.registerLidMapping(oldLid, cleanPhone);
       return existingPhone;
     }
 
@@ -625,7 +629,7 @@ export class BookingService {
         .select()
         .single();
 
-      if (oldLid) BaileysService.lidToPhoneMap.set(oldLid, cleanPhone);
+      if (oldLid) NotificationService.registerLidMapping(oldLid, cleanPhone);
       if (!repErr && repaired) return repaired;
       return { ...legacyLidRow, ...updatesLegacy };
     }
@@ -648,7 +652,7 @@ export class BookingService {
       if (Object.keys(updates).length > 0) {
         await supabase.from('clientes').update(updates).eq('id', existingPhone.id);
       }
-      if (cleanLid) BaileysService.lidToPhoneMap.set(cleanLid, cleanPhone);
+      if (cleanLid) NotificationService.registerLidMapping(cleanLid, cleanPhone);
       return existingPhone;
     }
 
@@ -668,7 +672,7 @@ export class BookingService {
       .single();
 
     if (createError) throw createError;
-    if (cleanLid) BaileysService.lidToPhoneMap.set(cleanLid, cleanPhone);
+    if (cleanLid) NotificationService.registerLidMapping(cleanLid, cleanPhone);
     return created;
   }
 
@@ -915,9 +919,9 @@ export class BookingService {
           let cleanPhone = String(cliente.telefono_wa).replace(/\D/g, '');
           if (cleanPhone.length === 10 && cleanPhone.startsWith('3')) cleanPhone = `57${cleanPhone}`;
           try {
-            await BaileysService.enviarMensajeDirecto(cleanPhone, msgAviso);
+            await NotificationService.sendDirectMessage(cleanPhone, msgAviso);
           } catch (e: any) {
-            console.warn('Error enviando aviso de liberación por Baileys:', e.message);
+            console.warn('Error enviando aviso de liberación por WhatsApp:', e.message);
           }
         }
       }

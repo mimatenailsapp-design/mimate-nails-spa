@@ -1,7 +1,6 @@
 import { BookingService, Complejo, Cancha, HorarioDisponible, getMontoAnticipoFijo, requiereAnticipoParaFecha, formatearCuentasRecaudoMensaje, getLlaveNumero, getTitularLimpio, enriquecerCancha, esIdentificadorLid, extraerDigitosLid, obtenerNombreRealManicurista, formatearHora12h, formatearFechaHora12h, COMPLEJO_COLUMNS_SIN_TOKEN } from '../services/bookingService.js';
 import { ReceiptVerificationService } from '../services/receiptVerificationService.js';
 import { AIReceptionistService, CitaActivaResumen, ContextoClientaCitas } from '../services/aiReceptionistService.js';
-import { NLUIntentService } from '../services/nluIntentService.js';
 import { supabase } from '../config/supabase.js';
 import { notificarCambioReservas } from '../services/realtimeService.js';
 import { SessionStoreService } from '../services/sessionStoreService.js';
@@ -53,24 +52,14 @@ export interface BotResponse {
 }
 
 interface UserSession {
-  paso: 'INICIO' | 'ATENDIENDO' | 'SELECCION_CANCHA' | 'SELECCION_FECHA' | 'SELECCION_HORA' | 'CONFIRMACION' | 'ESPERA_PAGO' | 'PEDIDO_ESPERA_DIRECCION';
+  paso: 'INICIO' | 'ATENDIENDO' | 'ESPERA_PAGO';
   complejoId?: string;
-  canchasDisponibles?: Cancha[];
-  canchaSeleccionada?: Cancha;
   fechaSeleccionada?: string; // YYYY-MM-DD
-  horariosDisponibles?: HorarioDisponible[];
-  horarioSeleccionado?: HorarioDisponible;
   reservaId?: string;
   nombreCliente?: string;
   ultimoMensaje: number;
   linkEnviado?: boolean;
   linkEnviadoAt?: number;
-  pedidoInfo?: {
-    detalle: string;
-    total: number;
-    direccion?: string;
-    items?: string[];
-  };
 }
 
 const sesiones: Map<string, UserSession> = new Map();
@@ -738,17 +727,15 @@ export class WhatsAppFlow {
 
       if (esSoloSaludo || input === 'cancelar' || input === 'menu' || input === 'inicio') {
         session.paso = 'INICIO';
-        session.canchaSeleccionada = undefined;
         session.fechaSeleccionada = undefined;
-        session.horariosDisponibles = undefined;
         session.reservaId = undefined;
 
-        if (esSpa && !mediaId && !directImageBuffer) {
-          return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
+        if (!mediaId && !directImageBuffer) {
+          return await this.manejarInicio(telefono, session, complejo, nombrePush);
         }
       }
 
-      // Detección inteligente de consultas libres (FAQ) y derivación a asesor humano para otros negocios
+      // Detección inteligente de consultas libres (FAQ) y derivación a asesor humano
       if (!mediaId && (AIReceptionistService.esSolicitudHumano(input) || AIReceptionistService.esPreguntaFrecuente(input))) {
         const consulta = await AIReceptionistService.responderConsulta(texto, complejo);
         if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
@@ -760,67 +747,23 @@ export class WhatsAppFlow {
         }
       }
 
-      // 3. COMPRENSIÓN NATURAL DE CONTEXTO GLOBAL (Primer mensaje, segundo mensaje o en cualquier paso)
-      const esComandoSistema = input.startsWith('cancha_') ||
-        input.startsWith('fecha_') ||
-        input.startsWith('hora_') ||
-        input.startsWith('hora2_') ||
-        input === 'contacto_asesor' ||
-        input === 'menu' ||
-        input === 'reiniciar' ||
-        input === 'cancelar';
-
-      if (!mediaId && !esComandoSistema && !esSoloSaludo) {
-        if (!session.canchasDisponibles || session.canchasDisponibles.length === 0) {
-          session.canchasDisponibles = await BookingService.getCanchas(complejo.id);
-        }
-
-        const respuestaContexto = await this.manejarContextoNatural(
-          telefono,
-          texto,
-          input,
-          session,
-          complejo,
-          nombrePush
-        );
-
-        if (respuestaContexto) {
-          return respuestaContexto;
-        }
-      }
-
-      // 4. FLUJO GUIADO DE RESERVAS Y CITAS
+      // 3. MOTOR ÚNICO DE CONVERSACIÓN (JL Mímate Nails Spa)
       switch (session.paso) {
         case 'INICIO':
-          return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
+          return await this.manejarInicio(telefono, session, complejo, nombrePush);
 
         case 'ATENDIENDO':
-          if (esSpa) {
-            return {
-              texto: `🌸 ¡Hola reina! 💕 Cuéntanos qué servicio o consulta tienes, o escribe *AGENDA* si deseas abrir el calendario de citas para reservar.`,
-            };
-          }
-          return await this.manejarInicio(telefono, session, complejo, nombrePush, texto);
-
-        case 'SELECCION_CANCHA':
-          return await this.manejarSeleccionCancha(input, session);
-
-        case 'SELECCION_FECHA':
-          return await this.manejarSeleccionFecha(input, session);
-
-        case 'SELECCION_HORA':
-          return await this.manejarSeleccionHora(input, session, telefono, complejo);
+          return {
+            texto: `🌸 ¡Hola reina! 💕 Cuéntanos qué servicio o consulta tienes, o escribe *AGENDA* si deseas abrir el calendario de citas para reservar.`,
+          };
 
         case 'ESPERA_PAGO':
           return await this.manejarEsperaPago(input, session, complejo, mediaId, mediaType, directImageBuffer);
 
         default:
           session.paso = 'INICIO';
-          const esSpaDef = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
           return {
-            texto: esSpaDef
-              ? `🌸 ¡Hola reina! Escribe *HOLA* o *MENU* para consultar nuestros servicios y agendar tu cita en *${complejo.nombre}* 💕💅.`
-              : `¡Hola! Escribe *HOLA* para comenzar tu reserva en *${complejo.nombre}*.`,
+            texto: `🌸 ¡Hola reina! Escribe *HOLA* o *MENU* para consultar nuestros servicios y agendar tu cita en *${complejo.nombre}* 💕💅.`,
           };
       }
     } catch (globalErr: any) {
@@ -852,286 +795,51 @@ export class WhatsAppFlow {
   /**
    * Procesa comprensión de lenguaje natural para reservas y citas en cualquier momento
    */
-  private static async manejarContextoNatural(
-    telefono: string,
-    texto: string,
-    input: string,
-    session: UserSession,
-    complejo: Complejo,
-    nombrePush?: string
-  ): Promise<BotResponse | null> {
-    const canchas = session.canchasDisponibles || (await BookingService.getCanchas(complejo.id));
-    session.canchasDisponibles = canchas;
-
-    const ctx = await NLUIntentService.extraerContexto(texto, complejo, canchas);
-    if (!ctx.esContextual) {
-      return null;
-    }
-
-    if (ctx.intencion === 'RESERVA') {
-      await BookingService.getOrCreateCliente(telefono, nombrePush);
-
-      // Determinar cancha
-      let cancha = ctx.cancha || session.canchaSeleccionada;
-      if (!cancha && canchas.length === 1) {
-        cancha = canchas[0];
-      }
-
-      // Determinar fecha
-      let fecha = ctx.fecha || session.fechaSeleccionada;
-      if (!fecha && ctx.hora) {
-        fecha = NLUIntentService.formatearIso(NLUIntentService.getFechaHoraColombia());
-      }
-
-      const hora = ctx.hora;
-      const duracionHoras = ctx.duracionHoras || 1;
-
-      // CASO 1: Cancha + Fecha + Hora
-      if (cancha && fecha && hora) {
-        session.canchaSeleccionada = cancha;
-        session.fechaSeleccionada = fecha;
-
-        const horarios = await BookingService.getHorariosDisponibles(cancha.id, fecha);
-        session.horariosDisponibles = horarios;
-
-        const horaPrefix = hora.slice(0, 5);
-        const slotMatch = horarios.find((h) => h.hora_inicio.startsWith(horaPrefix));
-
-        if (slotMatch && slotMatch.disponible) {
-          const idHora = duracionHoras === 2 ? `hora2_${horaPrefix}` : `hora_${horaPrefix}`;
-          return await this.manejarSeleccionHora(idHora, session, telefono, complejo);
-        } else {
-          // El horario solicitado no está disponible
-          const nombreEsp = obtenerNombreRealManicurista(cancha);
-          const horaSolicitadaFmt = formatearHora12h(horaPrefix);
-          const disponibles = horarios.filter((h) => h.disponible);
-          if (disponibles.length === 0) {
-            session.paso = 'SELECCION_FECHA';
-            return {
-              texto: `⚠️ *Horario no disponible*\n\n` +
-                `El turno de las *${horaSolicitadaFmt}* para *${nombreEsp}* el *${fecha}* ya se encuentra reservado.\n\n` +
-                `❌ Lamentablemente no quedan más turnos libres para esta fecha en este espacio.\n` +
-                `👉 Por favor escribe otra fecha (ej. *"mañana"*, *"el sábado"*) o escribe *MENU*.`,
-            };
-          }
-
-          session.paso = 'SELECCION_HORA';
-          const filasAlt: InteractiveRow[] = disponibles.slice(0, 6).map((h) => {
-            const precioFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(h.precio);
-            return {
-              id: `hora_${h.hora_inicio.slice(0, 5)}`,
-              title: `${formatearHora12h(h.hora_inicio)} a ${formatearHora12h(h.hora_fin)}`.slice(0, 24),
-              description: `${precioFmt} • Disponible hoy`.slice(0, 72),
-            };
-          });
-
-          const textoRespuesta = `⚠️ *Horario ocupado*\n\n` +
-            `El turno de las *${horaSolicitadaFmt}* para *${nombreEsp}* el *${fecha}* ya fue reservado por otro usuario.\n\n` +
-            `✨ *¡Pero tenemos estos turnos disponibles para ti hoy con ${nombreEsp}!*:\n` +
-            `Por favor selecciona tu horario alternativo del menú desplegable a continuación:`;
-
-          return {
-            texto: textoRespuesta,
-            interactive: {
-              type: 'list',
-              header: 'Horarios Disponibles',
-              body: textoRespuesta,
-              footer: 'Elige del menú o escribe ASESOR',
-              action: {
-                button: 'Ver Horarios',
-                sections: [{ title: 'Turnos Disponibles', rows: filasAlt }],
-              },
-            },
-          };
-        }
-      }
-
-      // CASO 2: Cancha + Fecha (sin hora)
-      if (cancha && fecha && !hora) {
-        session.canchaSeleccionada = cancha;
-        return await this.manejarSeleccionFecha(fecha, session);
-      }
-
-      // CASO 3: Fecha + Hora (sin Cancha identificada y hay múltiples canchas)
-      if (!cancha && fecha && hora && canchas.length > 1) {
-        session.fechaSeleccionada = fecha;
-        const canchasLibres: Cancha[] = [];
-        for (const c of canchas) {
-          try {
-            const hDisponibles = await BookingService.getHorariosDisponibles(c.id, fecha);
-            const tieneTurno = hDisponibles.some((h) => h.hora_inicio.startsWith(hora.slice(0, 5)) && h.disponible);
-            if (tieneTurno) canchasLibres.push(c);
-          } catch (e) {}
-        }
-
-        if (canchasLibres.length === 1) {
-          session.canchaSeleccionada = canchasLibres[0];
-          session.horariosDisponibles = await BookingService.getHorariosDisponibles(canchasLibres[0].id, fecha);
-          const idHora = duracionHoras === 2 ? `hora2_${hora.slice(0, 5)}` : `hora_${hora.slice(0, 5)}`;
-          return await this.manejarSeleccionHora(idHora, session, telefono, complejo);
-        }
-
-        if (canchasLibres.length > 1) {
-          session.paso = 'SELECCION_CANCHA';
-          const horaLibreFmt = formatearHora12h(hora);
-          const rows: InteractiveRow[] = canchasLibres.map((c) => ({
-            id: `cancha_${c.id}`,
-            title: c.nombre.slice(0, 24),
-            description: `Libre a las ${horaLibreFmt} • $${c.precio_estandar.toLocaleString('es-CO')}`.slice(0, 72),
-          }));
-
-          const textoResp = `📅 Para el *${fecha}* a las *${horaLibreFmt}* tenemos disponibles los siguientes espacios en *${complejo.nombre}*:\n\n` +
-            `👉 Selecciona en cuál de ellos deseas tu reserva o cita:`;
-
-          return {
-            texto: textoResp,
-            interactive: {
-              type: 'list',
-              header: 'Canchas Disponibles',
-              body: textoResp,
-              footer: 'Elige del menú o escribe ASESOR',
-              action: {
-                button: 'Elegir Cancha',
-                sections: [{ title: `Libres a las ${hora.slice(0, 5)}`, rows }],
-              },
-            },
-          };
-        }
-      }
-
-      // CASO 4: Solo Cancha
-      if (cancha && !fecha && !hora) {
-        return await this.manejarSeleccionCancha(`cancha_${cancha.id}`, session);
-      }
-    }
-
-    return null;
-  }
-
   private static async manejarInicio(
     telefono: string,
     session: UserSession,
     complejo: Complejo,
     nombrePush?: string,
-    textoMensaje?: string
+    _textoMensaje?: string
   ): Promise<BotResponse> {
     await BookingService.getOrCreateCliente(telefono, nombrePush);
 
-    // Consultar ÚNICAMENTE las canchas de esta empresa
-    const canchas = await BookingService.getCanchas(complejo.id);
-    session.canchasDisponibles = canchas;
-    session.paso = 'SELECCION_CANCHA';
+    session.paso = 'ATENDIENDO';
+    session.linkEnviado = true;
+    session.linkEnviadoAt = Date.now();
+    const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
+    const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono, nombre: nombrePush });
 
-    if (canchas.length === 0) {
-      return {
-        texto: `👋 ¡Hola ${nombrePush || ''}! Bienvenido a las reservas 24/7 de *${complejo.nombre}*.\n\n⚠️ Este spa aún no tiene manicuristas activas registradas.`,
-      };
-    }
+    const exigeAnticipo = (Number(complejo.porcentaje_anticipo_minimo) || 0) > 0;
+    const montoFijo = getMontoAnticipoFijo(complejo);
+    const montoFijoFmt = '$' + montoFijo.toLocaleString('es-CO');
+    const textoAnticipo = exigeAnticipo
+      ? `💅 Pre-reserva fácil con abono fijo de ${montoFijoFmt} para asegurar tu cupo.`
+      : `💅 Sin cobros anticipados (pagas en el spa).`;
 
-    // COMPRENSIÓN DE CONTEXTO INICIAL: Si la clienta escribió directamente lo que busca
-    // Ejemplos: "Hola quiero manicura hoy a las 3pm", "Cita con Manicurista 1 mañana a las 11"
-    if (textoMensaje && textoMensaje.trim().length > 3) {
-      const inputLimpio = textoMensaje.trim().toLowerCase();
-      const esSoloSaludo = ['hola', 'buenas', 'buen dia', 'buenos dias', 'buenas tardes', 'menu', 'reiniciar'].includes(inputLimpio);
-
-      if (!esSoloSaludo) {
-        const contexto = this.extraerContextoReserva(textoMensaje, canchas);
-        if (contexto.cancha) {
-          session.canchaSeleccionada = contexto.cancha;
-          if (contexto.fecha) {
-            session.fechaSeleccionada = contexto.fecha;
-            session.paso = 'SELECCION_HORA';
-            if (contexto.hora) {
-              const horarios = await BookingService.getHorariosDisponibles(contexto.cancha.id, contexto.fecha);
-              session.horariosDisponibles = horarios;
-              const turnoMatch = horarios.find((h) => h.hora_inicio.startsWith(contexto.hora!) && h.disponible);
-              if (turnoMatch) {
-                return await this.manejarSeleccionHora(`hora_${turnoMatch.hora_inicio.slice(0, 5)}`, session, telefono, complejo);
-              }
-            }
-            return await this.manejarSeleccionFecha(contexto.fecha, session);
-          }
-          return await this.manejarSeleccionCancha(`cancha_${contexto.cancha.id}`, session);
-        }
-      }
-    }
-
-    const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
-
-    if (esSpa) {
-      session.paso = 'ATENDIENDO';
-      session.linkEnviado = true;
-      session.linkEnviadoAt = Date.now();
-      const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
-      const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono, nombre: nombrePush });
-
-      const exigeAnticipo = (Number(complejo.porcentaje_anticipo_minimo) || 0) > 0;
-      const montoFijo = getMontoAnticipoFijo(complejo);
-      const montoFijoFmt = '$' + montoFijo.toLocaleString('es-CO');
-      const textoAnticipo = exigeAnticipo
-        ? `💅 Pre-reserva fácil con abono fijo de ${montoFijoFmt} para asegurar tu cupo.`
-        : `💅 Sin cobros anticipados (pagas en el spa).`;
-
-      const saludoNombre = nombrePush ? ` ${nombrePush}` : '';
-      const textoSpa =
-        `🌸✨ *¡HOLA${saludoNombre ? saludoNombre.toUpperCase() : ' REINA'}! BIENVENIDA A JL MÍMATE NAILS* ✨🌸\n\n` +
-        `Nos alegra mucho saludarte. Para agendar tu cita, ver nuestros servicios y elegir tu manicurista preferida, abre nuestra agenda en el siguiente enlace:\n\n` +
-        `📅 *ABRIR AGENDA:*\n👉 ${urlAgenda}\n\n` +
-        `📍 Pereira, Cuba (Calle 66 bis #26-57)\n` +
-        `${textoAnticipo}\n\n` +
-        `¡Te esperamos con amor para consentirte! 💕`;
-
-      return {
-        texto: textoSpa,
-        urlRedirect: urlAgenda,
-        interactive: {
-          type: 'cta_url',
-          header: '🌸 JL Mímate Nails Spa',
-          body: textoSpa,
-          footer: 'JL Mímate Nails',
-          action: {
-            name: 'cta_url',
-            parameters: {
-              display_text: 'Abrir Agenda',
-              url: urlAgenda,
-            },
-          },
-        },
-      };
-    }
-
-    const rows: InteractiveRow[] = canchas.slice(0, 9).map((c) => ({
-      id: `cancha_${c.id}`,
-      title: c.nombre.slice(0, 24),
-      description: `${c.deporte.toUpperCase().replace('_', ' ')} • $${c.precio_estandar.toLocaleString('es-CO')}`.slice(0, 72),
-    }));
-
-    // Opción para hablar directamente con un encargado o asesor
-    rows.push({
-      id: 'contacto_asesor',
-      title: '💬 Hablar con Asesor',
-      description: 'Atención personalizada con encargado',
-    });
-
-    const textoRespuesta = `👋 ¡Hola ${nombrePush || ''}! Bienvenido a las reservas 24/7 de *${complejo.nombre}*.\n\n` +
-      `• Abre el menú desplegable a continuación para seleccionar tu cancha o servicio ⚽🎾.\n` +
-      `• O puedes escribir *ASESOR* en cualquier momento para hablar con un encargado.`;
+    const saludoNombre = nombrePush ? ` ${nombrePush}` : '';
+    const textoSpa =
+      `🌸✨ *¡HOLA${saludoNombre ? saludoNombre.toUpperCase() : ' REINA'}! BIENVENIDA A JL MÍMATE NAILS* ✨🌸\n\n` +
+      `Nos alegra mucho saludarte. Para agendar tu cita, ver nuestros servicios y elegir tu manicurista preferida, abre nuestra agenda en el siguiente enlace:\n\n` +
+      `📅 *ABRIR AGENDA:*\n👉 ${urlAgenda}\n\n` +
+      `📍 Pereira, Cuba (Calle 66 bis #26-57)\n` +
+      `${textoAnticipo}\n\n` +
+      `¡Te esperamos con amor para consentirte! 💕`;
 
     return {
-      texto: textoRespuesta,
+      texto: textoSpa,
+      urlRedirect: urlAgenda,
       interactive: {
-        type: 'list',
-        header: complejo.nombre.slice(0, 60),
-        body: textoRespuesta,
-        footer: 'Elige del menú o escribe ASESOR',
+        type: 'cta_url',
+        header: '🌸 JL Mímate Nails Spa',
+        body: textoSpa,
+        footer: 'JL Mímate Nails',
         action: {
-          button: 'Elegir Opción',
-          sections: [
-            {
-              title: 'Canchas y Opciones',
-              rows,
-            },
-          ],
+          name: 'cta_url',
+          parameters: {
+            display_text: 'Abrir Agenda',
+            url: urlAgenda,
+          },
         },
       },
     };
@@ -1178,565 +886,6 @@ export class WhatsAppFlow {
     };
   }
 
-  private static async manejarSeleccionCancha(input: string, session: UserSession): Promise<BotResponse> {
-    if (!session.canchasDisponibles || session.canchasDisponibles.length === 0) {
-      session.paso = 'INICIO';
-      return { texto: '⚠️ Sesión expirada. Por favor escribe *HOLA* para iniciar tu reserva.' };
-    }
-
-    let canchaEncontrada: Cancha | undefined;
-
-    if (input.startsWith('cancha_')) {
-      const id = input.replace('cancha_', '');
-      canchaEncontrada = session.canchasDisponibles.find((c) => c.id === id);
-    } else {
-      const idx = parseInt(input, 10) - 1;
-      if (!isNaN(idx) && session.canchasDisponibles[idx]) {
-        canchaEncontrada = session.canchasDisponibles[idx];
-      } else {
-        canchaEncontrada = session.canchasDisponibles.find(
-          (c) => c.nombre.toLowerCase().includes(input) || input.includes(c.nombre.toLowerCase())
-        );
-      }
-    }
-
-    if (!canchaEncontrada) {
-      return {
-        texto: '⚠️ Por favor selecciona una opción válida del menú desplegable de manicuristas.',
-      };
-    }
-
-    session.canchaSeleccionada = canchaEncontrada;
-    session.paso = 'SELECCION_FECHA';
-
-    const hoy = this.getFechaHoraColombia();
-    const nombresDias = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
-    const nombresMeses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-
-    const filasProximosDias: InteractiveRow[] = [];
-
-    // Generar opciones para los próximos 6 días
-    for (let i = 0; i < 6; i++) {
-      const d = new Date(hoy);
-      d.setDate(hoy.getDate() + i);
-      const fechaIso = this.formatearIso(d);
-
-      const nombreDia = nombresDias[d.getDay()];
-      const nombreMes = nombresMeses[d.getMonth()];
-      const diaStr = String(d.getDate()).padStart(2, '0');
-
-      let etiqueta = `${nombreDia} ${diaStr} ${nombreMes}`;
-      if (i === 0) etiqueta = `Hoy (${nombreDia})`;
-      else if (i === 1) etiqueta = `Mañana (${nombreDia})`;
-
-      filasProximosDias.push({
-        id: `fecha_${fechaIso}`,
-        title: etiqueta.slice(0, 24),
-        description: `Reservar para el ${fechaIso}`,
-      });
-    }
-
-    const filasPersonalizadas: InteractiveRow[] = [
-      {
-        id: 'fecha_personalizada',
-        title: '✏️ Otra fecha',
-        description: 'Escribe cualquier fecha del año',
-      },
-      {
-        id: 'contacto_asesor',
-        title: '💬 Hablar con Asesor',
-        description: 'Atención con un encargado del local',
-      },
-    ];
-
-    const sections: InteractiveSection[] = [
-      { title: 'Fechas Próximas'.slice(0, 24), rows: filasProximosDias },
-      { title: 'Otras Opciones'.slice(0, 24), rows: filasPersonalizadas },
-    ];
-
-    const texto = `💅 Especialista: *${session.canchaSeleccionada.nombre}*\n\n` +
-      `¿Para qué fecha deseas tu cita?\n` +
-      `• Despliega el menú tocando *[Elegir Fecha]*.\n` +
-      `• O puedes **escribir directamente la fecha que quieras** (ej: *"18 de octubre"*, *"el viernes"*).\n` +
-      `• O escribe *ASESOR* en cualquier momento para hablar con una encargada.`;
-
-    return {
-      texto,
-      interactive: {
-        type: 'list',
-        header: 'Selección de Fecha',
-        body: texto,
-        footer: 'Elige del menú o escribe ASESOR',
-        action: {
-          button: 'Elegir Fecha',
-          sections,
-        },
-      },
-    };
-  }
-
-  /**
-   * Obtiene la fecha y hora actual en la zona horaria de Colombia (America/Bogota, UTC-5)
-   */
-  public static getFechaHoraColombia(): Date {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Bogota',
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-      hour12: false,
-    }).formatToParts(new Date());
-
-    const get = (type: string) => parseInt(parts.find((p) => p.type === type)?.value || '0', 10);
-    return new Date(get('year'), get('month') - 1, get('day'), get('hour'), get('minute'), get('second'));
-  }
-
-  /**
-   * Obtiene la fecha de hoy en Colombia en formato YYYY-MM-DD
-   */
-  public static getHoyColombiaStr(): string {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'America/Bogota',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(new Date());
-
-    const y = parts.find((p) => p.type === 'year')?.value;
-    const m = parts.find((p) => p.type === 'month')?.value;
-    const d = parts.find((p) => p.type === 'day')?.value;
-    return `${y}-${m}-${d}`;
-  }
-
-  /**
-   * Formatea un Date a YYYY-MM-DD
-   */
-  public static formatearIso(d: Date): string {
-    const anio = d.getFullYear();
-    const mes = String(d.getMonth() + 1).padStart(2, '0');
-    const dia = String(d.getDate()).padStart(2, '0');
-    return `${anio}-${mes}-${dia}`;
-  }
-
-  private static interpretarFecha(input: string): string | null {
-    if (!input) return null;
-    const limpio = input.toLowerCase().trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const hoy = this.getFechaHoraColombia();
-
-    // 1. Detección directa de fecha ISO YYYY-MM-DD en cualquier parte de la cadena (ej. fecha_2026-10-06, 2026-10-06)
-    const isoMatch = limpio.match(/(20\d{2}-\d{2}-\d{2})/);
-    if (isoMatch) return isoMatch[1];
-
-    // 2. Comandos y palabras clave para hoy / mañana / pasado mañana
-    if (limpio.includes('pasado manana') || limpio === '3') {
-      const p = new Date(hoy);
-      p.setDate(hoy.getDate() + 2);
-      return this.formatearIso(p);
-    }
-    if (limpio.includes('hoy') || limpio === '1') {
-      return this.formatearIso(hoy);
-    }
-    if (limpio.includes('manana') || limpio === '2') {
-      const m = new Date(hoy);
-      m.setDate(hoy.getDate() + 1);
-      return this.formatearIso(m);
-    }
-
-    // 3. Formato texto natural: "mar 06 oct", "18 de octubre", "el 25 de noviembre de 2026", "6 oct"
-    const meses: Record<string, number> = {
-      enero: 0, ene: 0,
-      febrero: 1, feb: 1,
-      marzo: 2, mar: 2,
-      abril: 3, abr: 3,
-      mayo: 4, may: 4,
-      junio: 5, jun: 5,
-      julio: 6, jul: 6,
-      agosto: 7, ago: 7,
-      septiembre: 8, sep: 8, sept: 8,
-      octubre: 9, oct: 9,
-      noviembre: 10, nov: 10,
-      diciembre: 11, dic: 11,
-    };
-
-    const regexTextoMes = /(?:(?:dom|lun|mar|mie|jue|vie|sab|domingo|lunes|martes|miercoles|jueves|viernes|sabado)\s+)?(\d{1,2})\s+(?:de\s+)?([a-z]+)(?:\s+(?:de\s+)?(\d{4}))?/;
-    const matchTextoMes = limpio.match(regexTextoMes);
-    if (matchTextoMes) {
-      const dia = parseInt(matchTextoMes[1], 10);
-      const nombreMes = matchTextoMes[2];
-      if (meses[nombreMes] !== undefined) {
-        const mes = meses[nombreMes];
-        const anio = matchTextoMes[3] ? parseInt(matchTextoMes[3], 10) : hoy.getFullYear();
-        const d = new Date(anio, mes, dia);
-        if (!matchTextoMes[3] && d < hoy && (hoy.getTime() - d.getTime()) > 86400000) {
-          d.setFullYear(anio + 1);
-        }
-        return this.formatearIso(d);
-      }
-    }
-
-    // 4. Formato DD/MM o DD-MM o DD/MM/AAAA (ej. 15/10 o 15-10-2026)
-    const regexBarra = /(?:^|\s|[^\d\-])(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?(?:\s|[^\d\-]|$)/;
-    const matchBarra = limpio.match(regexBarra);
-    if (matchBarra) {
-      const dia = parseInt(matchBarra[1], 10);
-      const mes = parseInt(matchBarra[2], 10) - 1;
-      const anio = matchBarra[3] ? parseInt(matchBarra[3], 10) : hoy.getFullYear();
-      const d = new Date(anio, mes, dia);
-      if (!matchBarra[3] && d < hoy && (hoy.getTime() - d.getTime()) > 86400000) {
-        d.setFullYear(anio + 1);
-      }
-      return this.formatearIso(d);
-    }
-
-    // 5. Días de la semana relativos: "lunes", "el próximo viernes", "el otro sábado"
-    const diasSemana: Record<string, number> = {
-      domingo: 0, dom: 0,
-      lunes: 1, lun: 1,
-      martes: 2, mar: 2,
-      miercoles: 3, mie: 3,
-      jueves: 4, jue: 4,
-      viernes: 5, vie: 5,
-      sabado: 6, sab: 6,
-    };
-
-    for (const [nombreDia, targetDay] of Object.entries(diasSemana)) {
-      const regWord = new RegExp(`\\b${nombreDia}\\b`, 'i');
-      if (regWord.test(limpio)) {
-        const esProximaSemana = limpio.includes('proxim') || limpio.includes('otra') || limpio.includes('siguiente');
-        const diaActual = hoy.getDay();
-        let diff = targetDay - diaActual;
-
-        if (diff <= 0) {
-          diff += 7; // Próximo día
-        }
-        if (esProximaSemana && diff < 7) {
-          diff += 7; // Próxima semana
-        }
-
-        const fechaCalculada = new Date(hoy);
-        fechaCalculada.setDate(hoy.getDate() + diff);
-        return this.formatearIso(fechaCalculada);
-      }
-    }
-
-    return null;
-  }
-
-  private static async manejarSeleccionFecha(input: string, session: UserSession): Promise<BotResponse> {
-    const inputLimpio = input.toLowerCase().trim();
-
-    // Si el usuario tocó "✏️ Escribir otra fecha" en el menú desplegable
-    if (inputLimpio === 'fecha_personalizada' || inputLimpio.includes('otra fecha') || inputLimpio === 'otra') {
-      return {
-        texto: `📅 *Escribe la fecha que deseas para tu cita:*\n\nPuedes escribirla con total libertad como prefieras:\n` +
-          `• Por nombre del mes: *"18 de octubre"*, *"5 de noviembre"*\n` +
-          `• Por números: *"18/10"*, *"25/11/2026"*\n` +
-          `• Por día relativo: *"el próximo viernes"*, *"el otro sábado"*\n\n` +
-          `✍️ Escribe tu fecha aquí abajo:`,
-      };
-    }
-
-    const fecha = this.interpretarFecha(input);
-
-    if (!fecha) {
-      return {
-        texto: '⚠️ No entendí la fecha. Puedes seleccionar una fecha sugerida en el menú tocando *Elegir Fecha*, o escribir libremente la fecha que quieras (ej. *"18 de octubre"*, *"el próximo viernes"* o *"15/10"*).',
-      };
-    }
-
-    // Validar que no sea una fecha en el pasado usando la fecha de Colombia (UTC-5)
-    const hoyStr = this.getHoyColombiaStr();
-    if (fecha < hoyStr) {
-      return {
-        texto: `⚠️ La fecha que ingresaste (*${fecha}*) ya pasó. Por favor escribe una fecha futura (ejemplo: *"18 de octubre"* o *"el próximo sábado"*).`,
-      };
-    }
-
-    session.fechaSeleccionada = fecha;
-    session.paso = 'SELECCION_HORA';
-
-    const horarios: HorarioDisponible[] = await BookingService.getHorariosDisponibles(session.canchaSeleccionada!.id, fecha);
-    const disponibles = horarios.filter((h: HorarioDisponible) => h.disponible);
-    session.horariosDisponibles = disponibles;
-
-    if (disponibles.length === 0) {
-      session.paso = 'SELECCION_FECHA';
-      return {
-        texto: `❌ No hay horarios disponibles para el *${fecha}* en *${session.canchaSeleccionada!.nombre}*.\nPor favor selecciona otra fecha desde el menú desplegable.`,
-      };
-    }
-
-    // WhatsApp permite un máximo de 10 filas por mensaje interactivo de tipo lista
-    const filas1Hora: InteractiveRow[] = [];
-    const filas2Horas: InteractiveRow[] = [];
-
-    // Opciones de 1 hora (hasta 5 opciones)
-    for (const h of disponibles.slice(0, 5)) {
-      const precioFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(h.precio);
-      filas1Hora.push({
-        id: `hora_${h.hora_inicio.slice(0, 5)}`,
-        title: `${formatearHora12h(h.hora_inicio)}-${formatearHora12h(h.hora_fin)} (1h)`.slice(0, 24),
-        description: `${precioFmt} • 60 min`.slice(0, 72),
-      });
-    }
-
-    // Opciones de 2 horas seguidas (hasta 4 opciones si hay horas consecutivas libres)
-    for (let i = 0; i < disponibles.length - 1; i++) {
-      const h1 = disponibles[i];
-      const h2 = disponibles[i + 1];
-      if (h1 && h2 && h1.hora_fin === h2.hora_inicio && filas2Horas.length < 4) {
-        const precioTotal2h = h1.precio + h2.precio;
-        const precioTotalFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(precioTotal2h);
-        filas2Horas.push({
-          id: `hora2_${h1.hora_inicio.slice(0, 5)}`,
-          title: `${formatearHora12h(h1.hora_inicio)}-${formatearHora12h(h2.hora_fin)} (2h)`.slice(0, 24),
-          description: `${precioTotalFmt} • 120 min seguidos`.slice(0, 72),
-        });
-      }
-    }
-
-    const sections: InteractiveSection[] = [];
-    if (filas1Hora.length > 0) {
-      sections.push({ title: 'Turnos de 1 Hora', rows: filas1Hora });
-    }
-    if (filas2Horas.length > 0) {
-      sections.push({ title: 'Turnos de 2 Horas', rows: filas2Horas });
-    }
-
-    const texto = `📅 *${session.canchaSeleccionada!.nombre}* el *${fecha}*\n\n` +
-      `¡Hay turnos disponibles de 1 y 2 horas! Despliega el menú a continuación para seleccionar el horario:\n` +
-      `• _(Si necesitas un horario especial o ayuda, escribe *ASESOR* para hablar con un encargado)_`;
-
-    return {
-      texto,
-      interactive: {
-        type: 'list',
-        header: 'Horarios Disponibles',
-        body: texto,
-        footer: 'Elige del menú o escribe ASESOR',
-        action: {
-          button: 'Elegir Horario',
-          sections,
-        },
-      },
-    };
-  }
-
-  private static async manejarSeleccionHora(
-    input: string,
-    session: UserSession,
-    telefono: string,
-    complejo: Complejo
-  ): Promise<BotResponse> {
-    if (!session.horariosDisponibles || session.horariosDisponibles.length === 0) {
-      session.paso = 'SELECCION_FECHA';
-      return { texto: '⚠️ Horarios no cargados. Por favor selecciona nuevamente la fecha.' };
-    }
-
-    const esBloque2h = input.startsWith('hora2_') || input.includes('2 horas') || input.includes('2h');
-    let duracionHoras = esBloque2h ? 2 : 1;
-    let horario: HorarioDisponible | undefined;
-    let horaIniNorm = '';
-    let horaFinNorm = '';
-    let precioTotal = 0;
-
-    if (esBloque2h) {
-      const horaLimpia = input.replace('hora2_', '').replace('hora_', '').slice(0, 5);
-      const h1Idx = session.horariosDisponibles.findIndex((h) => h.hora_inicio.startsWith(horaLimpia));
-      const h1 = session.horariosDisponibles[h1Idx];
-      const h2 = session.horariosDisponibles[h1Idx + 1];
-
-      if (h1 && h2 && h1.hora_fin === h2.hora_inicio) {
-        horario = h1;
-        horaIniNorm = h1.hora_inicio.slice(0, 5);
-        horaFinNorm = h2.hora_fin.slice(0, 5);
-        precioTotal = h1.precio + h2.precio;
-      } else if (h1) {
-        duracionHoras = 1;
-        horario = h1;
-        horaIniNorm = h1.hora_inicio.slice(0, 5);
-        horaFinNorm = h1.hora_fin.slice(0, 5);
-        precioTotal = h1.precio;
-      }
-    } else {
-      if (input.startsWith('hora_')) {
-        const horaLimpia = input.replace('hora_', '').slice(0, 5);
-        horario = session.horariosDisponibles.find((h) => h.hora_inicio.startsWith(horaLimpia));
-      } else {
-        const idx = parseInt(input, 10) - 1;
-        if (!isNaN(idx) && session.horariosDisponibles[idx]) {
-          horario = session.horariosDisponibles[idx];
-        } else {
-          horario = session.horariosDisponibles.find((h) => input.includes(h.hora_inicio.slice(0, 5)));
-        }
-      }
-      if (horario) {
-        horaIniNorm = horario.hora_inicio.slice(0, 5);
-        horaFinNorm = horario.hora_fin.slice(0, 5);
-        precioTotal = horario.precio;
-      }
-    }
-
-    if (!horario || !horaIniNorm || !horaFinNorm) {
-      return {
-        texto: '⚠️ Opción de horario inválida. Despliega el menú y selecciona uno de los turnos disponibles.',
-      };
-    }
-
-    session.horarioSeleccionado = horario;
-
-    const cliente = await BookingService.getOrCreateCliente(telefono);
-    if (!cliente) {
-      return {
-        texto: '⚠️ No fue posible identificar un número telefónico válido para completar esta reserva.',
-      };
-    }
-
-    const formatearTimestampIso = (fecha: string, hora: string): string => {
-      const match = hora.match(/^(\d{1,2}):(\d{2})/);
-      const hh = match ? match[1].padStart(2, '0') : '00';
-      const mm = match ? match[2].padStart(2, '0') : '00';
-      return `${fecha}T${hh}:${mm}:00Z`;
-    };
-
-    const fechaInicioIso = formatearTimestampIso(session.fechaSeleccionada!, horaIniNorm);
-    const fechaFinIso = formatearTimestampIso(session.fechaSeleccionada!, horaFinNorm);
-
-    try {
-      // Re-verificar en tiempo real que el horario siga verdaderamente libre y no haya sido tomado
-      const horariosActuales = await BookingService.getHorariosDisponibles(session.canchaSeleccionada!.id, session.fechaSeleccionada!);
-      const turnoLibre = horariosActuales.find((h) => h.hora_inicio.startsWith(horaIniNorm) && h.disponible);
-      if (!turnoLibre) {
-        return {
-          texto: '⚠️ *Horario no disponible*\n\nEste turno acaba de ser apartado por otro usuario o se encuentra bloqueado. Por favor despliega el menú para seleccionar un horario libre.',
-        };
-      }
-
-      const exigeAnticipo = requiereAnticipoParaFecha(complejo, session.fechaSeleccionada);
-      const montoFijo = getMontoAnticipoFijo(complejo);
-      const anticipoCalculado = exigeAnticipo ? Math.min(precioTotal, montoFijo) : 0;
-
-      const reserva = await BookingService.crearPreReserva({
-        canchaId: session.canchaSeleccionada!.id,
-        clienteId: cliente.id,
-        fechaInicio: fechaInicioIso,
-        fechaFin: fechaFinIso,
-        valorTotal: precioTotal,
-        montoAnticipo: anticipoCalculado,
-        exigeAnticipo: exigeAnticipo,
-      });
-
-      const totalFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(precioTotal);
-      const horaIniFmt = formatearHora12h(horaIniNorm);
-      const horaFinFmt = formatearHora12h(horaFinNorm);
-
-      // CASO A: EL ESCENARIO NO EXIGE ABONO / ANTICIPO (CONFIRMACIÓN INMEDIATA)
-      if (!exigeAnticipo) {
-        session.reservaId = reserva.id;
-        session.paso = 'INICIO';
-
-        const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
-        const nombreEspecialistaConfirm = obtenerNombreRealManicurista(session.canchaSeleccionada);
-
-        if (esSpa) {
-          return {
-            texto: `🌸✨ *¡CITA 100% CONFIRMADA EN JL MÍMATE NAILS!* ✨🌸\n\n` +
-              `🏢 Spa: *${complejo.nombre}*\n` +
-              `💅 Especialista: *${nombreEspecialistaConfirm}*\n` +
-              `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-              `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
-              `💰 Valor: *${totalFmt}*\n\n` +
-              `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
-              `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
-              `✨ El pago lo realizas directamente en el spa al recibir tu atención (sin cobro anticipado).\n\n` +
-              `🔔 Te enviaremos un recordatorio 1 día antes con opciones interactivas para gestionar tu cita. ¡Nos vemos para consentirte reina! 💕💅`,
-          };
-        }
-
-        return {
-          texto: `🌸✨ *¡CITA 100% CONFIRMADA EN JL MÍMATE NAILS!* ✨🌸\n\n` +
-            `🏢 Spa: *${complejo.nombre}*\n` +
-            `💅 Especialista: *${nombreEspecialistaConfirm}*\n` +
-            `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-            `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
-            `💰 Valor: *${totalFmt}*\n\n` +
-            `📍 Te esperamos con todo el amor en nuestro spa (Pereira, Cuba - Calle 66 bis #26-57).\n` +
-            `🗺️ Cómo llegar: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8\n` +
-            `✨ El pago lo realizas directamente en el spa al recibir tu atención (sin cobro anticipado).\n\n` +
-            `🔔 Te enviaremos un recordatorio 1 día antes con opciones para gestionar tu cita. ¡Nos vemos para consentirte reina! 💕💅`,
-        };
-      }
-
-      // CASO B: EL ESCENARIO EXIGE ABONO (BLOQUEO TEMPORAL DE 15 MIN Y ESPERA DE COMPROBANTE)
-      session.reservaId = reserva.id;
-      session.paso = 'ESPERA_PAGO';
-
-      const anticipoFmt = new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(reserva.valor_anticipo_requerido);
-      const cuentasMsg = formatearCuentasRecaudoMensaje(complejo);
-
-      return {
-        texto: `🔒 *¡Cita apartada temporalmente por 15 minutos!*\n\n` +
-          `🏢 Spa: *${complejo.nombre}*\n` +
-          `💅 Especialista: *${obtenerNombreRealManicurista(session.canchaSeleccionada)}*\n` +
-          `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-          `⏰ Horario: *${horaIniFmt} a ${horaFinFmt}*\n` +
-          `💰 Total: *${totalFmt}*\n` +
-          (Number(reserva.valor_anticipo_requerido) >= precioTotal
-            ? `💵 Valor a transferir (100% del servicio): *${anticipoFmt}*\n` +
-              `🏠 Saldo restante en el spa: *$0* (¡Servicio cubierto!)\n\n`
-            : `💵 Anticipo requerido: *${anticipoFmt}*\n\n`) +
-          `📲 *Cuentas Oficiales de Recaudo:*\n` +
-          `${cuentasMsg}\n\n` +
-          `📸 *¿Cómo confirmar?*\n` +
-          `Realiza la transferencia y *envía aquí la foto o captura del comprobante*.\n` +
-          `🤖 Nuestro sistema con Inteligencia Artificial lo auditará al instante para confirmar tu cita, o será validado por la administración.\n\n` +
-          `💬 _¿Tienes alguna duda con el pago o tu cita? Escribe *ASESOR* en cualquier momento para hablar con un encargado._`,
-      };
-    } catch (err: any) {
-      console.error('Error al apartar turno en reserva:', err);
-      return {
-        texto: this.formatearErrorAmigable(err),
-      };
-    }
-  }
-
-  private static formatearErrorAmigable(err: any): string {
-    const raw = (err?.message || '').toLowerCase();
-
-    // 1. Conflicto de turno ya reservado por otro usuario
-    if (
-      raw.includes('apartado por otra') ||
-      raw.includes('conflict') ||
-      raw.includes('23p01') ||
-      raw.includes('solapad') ||
-      raw.includes('no_doble_reserva')
-    ) {
-      return (
-        '⚠️ *¡Horario no disponible!*\n\n' +
-        'Este turno acaba de ser apartado por otra persona hace un momento.\n' +
-        'Por favor selecciona otro horario disponible o escribe *MENU* para volver a empezar.'
-      );
-    }
-
-    // 2. Mantenimiento o especialista bloqueada
-    if (raw.includes('bloquead') || raw.includes('mantenimiento') || raw.includes('inactiva')) {
-      return (
-        '⚠️ *Horario no disponible*\n\n' +
-        'Esta especialista se encuentra temporalmente fuera de servicio en ese rango horario.\n' +
-        'Por favor selecciona otro horario o escribe *MENU*.'
-      );
-    }
-
-    // 3. Fallo genérico / base de datos / sintaxis
-    return (
-      '⚠️ *No pudimos apartar el turno en este momento*\n\n' +
-      'Por favor intenta seleccionar otro horario o escribe *MENU* para volver al inicio.'
-    );
-  }
-
   private static async manejarEsperaPago(
     input: string,
     session: UserSession,
@@ -1750,11 +899,8 @@ export class WhatsAppFlow {
       return { texto: 'No hay ninguna reserva en proceso. Escribe *HOLA* para iniciar una nueva.' };
     }
 
-    const exigeAnticipo = (Number(complejo.porcentaje_anticipo_minimo) || 0) > 0;
     const montoFijo = getMontoAnticipoFijo(complejo);
-    const anticipoRequerido = session.horarioSeleccionado?.precio
-      ? Math.min(session.horarioSeleccionado.precio, montoFijo)
-      : montoFijo;
+    const anticipoRequerido = montoFijo;
 
     // ==============================================================================
     // CASO 1: EL CLIENTE ENVIÓ UNA IMAGEN (COMPROBANTE MULTIMEDIA -> OPCIÓN B CON IA)
@@ -1949,9 +1095,7 @@ export class WhatsAppFlow {
             `• Destino: *${analisis.destinatario_detectado || complejo.nombre}*\n\n` +
             `🌸✨ *¡CITA 100% CONFIRMADA EN JL MÍMATE NAILS!* ✨🌸\n` +
             `🏢 Spa: *${complejo.nombre}*\n` +
-            `💅 Especialista: *${obtenerNombreRealManicurista(session.canchaSeleccionada)}*\n` +
-            `📅 Fecha: *${session.fechaSeleccionada}*\n` +
-            `⏰ Horario: *${formatearHora12h(session.horarioSeleccionado?.hora_inicio)} a ${formatearHora12h(session.horarioSeleccionado?.hora_fin)}*\n\n` +
+            `${session.fechaSeleccionada ? `📅 Fecha: *${session.fechaSeleccionada}*\n` : ''}\n` +
             `🔔 Te enviaremos un recordatorio previo a tu cita. ¡Nos vemos para consentirte reina! 💕💅`,
         };
       }
@@ -2481,66 +1625,6 @@ export class WhatsAppFlow {
 
 
   /**
-   * Extrae cancha, fecha y hora cuando el cliente escribe con contexto natural
-   */
-  private static extraerContextoReserva(texto: string, canchas: Cancha[]): {
-    cancha?: Cancha;
-    fecha?: string;
-    hora?: string;
-  } {
-    const t = texto.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-
-    // 1. Cancha o Recurso
-    let canchaMatch: Cancha | undefined;
-    for (const c of canchas) {
-      const nom = c.nombre.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-      const deporte = c.deporte.toLowerCase();
-      const palabras = nom.split(/[\s\-()]+/);
-      const coincide = palabras.some((p) => p.length >= 4 && t.includes(p)) || t.includes(deporte);
-      if (coincide) {
-        canchaMatch = c;
-        break;
-      }
-    }
-
-    // 2. Fecha
-    let fechaMatch: string | undefined;
-    const palabrasTexto = texto.split(/\s+/);
-    for (let i = 0; i < palabrasTexto.length; i++) {
-      const fragmento = palabrasTexto.slice(i, i + 3).join(' ');
-      const f = this.interpretarFecha(fragmento);
-      if (f) {
-        fechaMatch = f;
-        break;
-      }
-    }
-    if (!fechaMatch && (t.includes('hoy') || t.includes('manana') || t.includes('viernes') || t.includes('sabado') || t.includes('domingo'))) {
-      fechaMatch = this.interpretarFecha(t) || undefined;
-    }
-
-    // 3. Hora (ej: "7pm", "19:00", "8:00", "3 de la tarde")
-    let horaMatch: string | undefined;
-    const horaRegex = /(?:a\s+las\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm|de la manana|de la tarde|de la noche)?/i;
-    const hMatch = texto.match(horaRegex);
-    if (hMatch) {
-      let num = parseInt(hMatch[1], 10);
-      const sufijo = (hMatch[3] || '').toLowerCase();
-      if ((sufijo.includes('pm') || sufijo.includes('tarde') || sufijo.includes('noche')) && num < 12) {
-        num += 12;
-      }
-      if (num >= 6 && num <= 23) {
-        horaMatch = `${String(num).padStart(2, '0')}:00`;
-      }
-    }
-
-    return {
-      cancha: canchaMatch,
-      fecha: fechaMatch,
-      hora: horaMatch,
-    };
-  }
-
-  /**
    * Procesa respuestas al recordatorio de 1 día antes:
    * 1. Confirmar cita
    * 2. Cancelar cita
@@ -2634,9 +1718,7 @@ export class WhatsAppFlow {
 
     // Resetear inmediatamente el paso de la sesión para salir de cualquier flujo anterior
     session.paso = 'INICIO';
-    session.canchaSeleccionada = undefined;
     session.fechaSeleccionada = undefined;
-    session.horariosDisponibles = undefined;
 
     let reserva: any = null;
 

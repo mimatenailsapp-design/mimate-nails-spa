@@ -273,8 +273,6 @@ export class ReminderService {
       const enviadoExitoso = await this.enviarWhatsApp(
         primera.telefono,
         mensaje,
-        undefined,
-        undefined,
         botonesOpciones
       );
 
@@ -474,8 +472,6 @@ export class ReminderService {
       const enviadoExitoso = await this.enviarWhatsApp(
         primera.telefono,
         mensaje,
-        undefined,
-        undefined,
         botonesOpciones
       );
 
@@ -497,8 +493,6 @@ export class ReminderService {
   private static async enviarWhatsApp(
     to: string,
     message: string,
-    _tokenOverride?: string,
-    _phoneIdOverride?: string,
     botones?: Array<{ id: string; title: string }>
   ): Promise<boolean> {
     let cleanPhone = to.replace(/\D/g, '');

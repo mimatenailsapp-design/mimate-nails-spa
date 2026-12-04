@@ -391,22 +391,12 @@ function addDebugLog(type: DebugLog['type'], detalles: any) {
   if (debugLogs.length > 50) debugLogs.pop();
 }
 
-// Endpoint de compatibilidad / webhook (Informativo, Baileys no necesita webhooks externos)
-app.all('/webhook', (req: Request, res: Response) => {
-  res.json({
-    status: 'activo',
-    proveedor: 'baileys',
-    mensaje: 'El bot opera de forma nativa a través de Baileys (WhatsApp Web directo). No requiere webhooks externos de Meta.',
-  });
-});
-
 // Forzar sincronización dinámica de LIDs de WhatsApp (solo administración)
 app.get(['/api/baileys/sync-lids', '/api/debug/sync-lids'], requireAdminAuth, async (req: Request, res: Response) => {
   await BaileysService.sincronizarLids(true);
   return res.json({
     ok: true,
     lids_mapeados: Array.from(BaileysService.lidToPhoneMap.entries()),
-    whitelist: BaileysService.getWhitelist(),
     eventos: BaileysService.eventosDebug.slice(0, 10),
   });
 });
@@ -674,8 +664,6 @@ function obtenerClaveDeduplicacionEnvio(cleanTo: string, message: string | BotRe
 async function enviarMensajeWhatsApp(
   to: string,
   message: string | BotResponse,
-  _customToken?: string,
-  _customPhoneId?: string,
   _intento: number = 0
 ): Promise<boolean> {
   let cleanTo = String(to).replace(/\D/g, '');
@@ -728,7 +716,7 @@ async function enviarMensajeWhatsApp(
       reintentosEnvioEnCurso.add(claveDedup);
       console.log(`🔁 [WHATSAPP] Reintento ${_intento + 1}/3 para ${cleanTo} en ${espera / 60000} min`);
       setTimeout(() => {
-        enviarMensajeWhatsApp(to, message, _customToken, _customPhoneId, _intento + 1).catch(() => {
+        enviarMensajeWhatsApp(to, message, _intento + 1).catch(() => {
           reintentosEnvioEnCurso.delete(claveDedup);
         });
       }, espera);
@@ -937,11 +925,9 @@ app.patch('/api/spa/config', requireAdminAuth, async (req: Request, res: Respons
       .maybeSingle();
     const llaveVal = llaveNumero !== undefined ? String(llaveNumero).trim() : (getLlaveNumero(compActual) || '');
 
-    // Persistir monto y llave en whatsapp_phone_number_id (VARCHAR(100) que NO es sobreescrito por Baileys)
-    updateData.whatsapp_phone_number_id = JSON.stringify({
-      monto: montoFijoValido,
-      llave: llaveVal,
-    });
+    // Persistir monto y llave en sus columnas propias (creadas en 003_complejos_config_columns.sql)
+    updateData.monto_anticipo_fijo = montoFijoValido;
+    updateData.llave_pago = llaveVal;
 
     if (horaApertura !== undefined) {
       const hAper = String(horaApertura).trim().slice(0, 5);
@@ -1705,9 +1691,7 @@ app.patch('/api/reservas/:id/aprobar-anticipo', requireAdminAuth, async (req: Re
 
       await enviarMensajeWhatsApp(
         cliente.telefono_wa,
-        mensajeConfirmacion,
-        complejo?.whatsapp_token,
-        complejo?.whatsapp_phone_number_id
+        mensajeConfirmacion
       );
     }
 
@@ -1766,9 +1750,7 @@ app.patch('/api/reservas/:id/rechazar-anticipo', requireAdminAuth, async (req: R
 
       await enviarMensajeWhatsApp(
         cliente.telefono_wa,
-        mensajeRechazo,
-        complejo?.whatsapp_token,
-        complejo?.whatsapp_phone_number_id
+        mensajeRechazo
       );
     }
 
@@ -2920,9 +2902,7 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
     try {
       const envioPromise = enviarMensajeWhatsApp(
         cleanPhone,
-        voucherWhatsApp,
-        undefined,
-        complejo?.whatsapp_phone_number_id
+        voucherWhatsApp
       ).catch((e: any) => {
         console.warn('No se pudo enviar WhatsApp inmediato:', e?.message || e);
         return false;

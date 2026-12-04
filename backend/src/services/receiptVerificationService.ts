@@ -20,13 +20,6 @@ export interface ResultadoVerificacionIA {
 
 export class ReceiptVerificationService {
   /**
-   * Deprecado: Las imágenes ahora se reciben y descargan directamente desde Baileys
-   */
-  static async descargarImagenMeta(_mediaId: string, _customToken?: string): Promise<{ buffer: Buffer; mimeType: string } | null> {
-    return null;
-  }
-
-  /**
    * Obtiene la fecha actual en zona horaria de Colombia en formato 'YYYY-MM-DD'
    */
   private static obtenerFechaActualCol(): { yyyyMmDd: string; dia: string; mes: string; anio: string; fechaTexto: string } {

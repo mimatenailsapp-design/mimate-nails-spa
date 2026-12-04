@@ -21,6 +21,7 @@ import { BotExclusionsService } from './botExclusionsService.js';
 import { SessionStoreService } from './sessionStoreService.js';
 import { WaAuthStateService, AuthStateHandle } from './waAuthStateService.js';
 import { InstanceLockService } from './instanceLockService.js';
+import { NotificationService } from './notificationService.js';
 import { supabase } from '../config/supabase.js';
 
 export type BaileysConnectionStatus =
@@ -350,14 +351,6 @@ export class BaileysService {
       detalle,
     });
     if (this.eventosDebug.length > 50) this.eventosDebug.pop();
-  }
-
-  public static getWhitelist(): string[] {
-    return [];
-  }
-
-  public static estaEnListaBlanca(_telefonoLimpio: string): boolean {
-    return true;
   }
 
   private static delay(ms: number): Promise<void> {
@@ -1168,7 +1161,6 @@ export class BaileysService {
       status: wsInactivo ? 'CONECTANDO' : this.statusConexion,
       tieneQr: !!this.qrCode,
       qr: this.qrCode,
-      whitelist: this.getWhitelist(),
       usuarioConectado: this.socket?.user?.id || null,
       wsAbierto: Boolean(wsAny?.isOpen && !wsAny?.isClosed && !wsAny?.isClosing),
       esDuenioCandado: InstanceLockService.isOwner(),
@@ -1182,3 +1174,12 @@ export class BaileysService {
     };
   }
 }
+
+// Registrar BaileysService como dispatcher desacoplado en NotificationService (rompe dependencia circular)
+NotificationService.registerDispatcher({
+  sendDirectMessage: (telefono, mensaje, botones) =>
+    BaileysService.enviarMensajeDirecto(telefono, mensaje, botones),
+  registerLidMapping: (lid, phone) => {
+    BaileysService.lidToPhoneMap.set(lid, phone);
+  },
+});
