@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
   WASocket,
   proto,
   WAMessage,
@@ -65,6 +66,7 @@ export class BaileysService {
   private static ultimoEventoEntranteMs = 0;
   private static conectadoDesdeMs = 0;
   private static intentosReconexion = 0;
+  private static waVersionCache: [number, number, number] | null = null;
   private static reconectarTimeout: NodeJS.Timeout | null = null;
   private static unsubProcess: (() => void) | null = null;
   private static colasPorChat = new Map<string, Promise<void>>();
@@ -406,20 +408,36 @@ export class BaileysService {
       const { state, saveCreds } = this.authHandle;
       const stats = this.authHandle.getStats();
 
+      // Obtener versión vigente de WhatsApp Web (evita rechazo 405 cuando la versión embebida en 6.7.24 caduca)
+      if (!this.waVersionCache) {
+        try {
+          const { version } = await Promise.race([
+            fetchLatestBaileysVersion(),
+            new Promise<{ version: [number, number, number] | null }>((resolve) =>
+              setTimeout(() => resolve({ version: null }), 8000)
+            ),
+          ]);
+          if (version) this.waVersionCache = version;
+        } catch (vErr: any) {
+          console.warn('[Baileys] No se pudo consultar fetchLatestBaileysVersion, usando versión por defecto:', vErr?.message || vErr);
+        }
+      }
+
       console.log('\n======================================================');
       console.log('🤖 INICIANDO SERVICIO DE BAILEYS (WHATSAPP - FASE 1)');
       console.log(`🔒 Instancia dueña: ${InstanceLockService.getOwnerId()}`);
+      console.log(`📦 Versión protocolo WA Web: ${this.waVersionCache ? this.waVersionCache.join('.') : 'embebida'}`);
       console.log(`💾 Auth state en RAM: ${stats.cachedKeys} llaves (db=${stats.dbEnabled})`);
       console.log('======================================================\n');
 
       this.statusConexion = 'CONECTANDO';
 
       // Configuración limpia de Baileys 6.7.24:
-      // - Sin fetchLatestBaileysVersion() (usa la versión de protocolo embebida en 6.7.24)
       // - markOnlineOnConnect: false -> el celular del spa sigue recibiendo notificaciones
       // - fireInitQueries: true (comportamiento oficial de Baileys, sin IQs caseros)
       // - Sin noopPlaceholderCache falso ni ev.flush() forzado
       const currentSocket = makeWASocket({
+        ...(this.waVersionCache ? { version: this.waVersionCache } : {}),
         auth: state,
         logger: pino({ level: 'warn' }),
         browser: Browsers.windows('Desktop'),
