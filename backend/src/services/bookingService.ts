@@ -803,8 +803,31 @@ export class BookingService {
     estado?: 'pendiente' | 'aprobado';
     revisadoPor?: string;
     notasAdmin?: string;
+    notasReservaFinal?: string;
   }) {
-    const { data: pago, error: pagoError } = await supabase
+    const updatePayload: Record<string, any> = {
+      estado: 'confirmada',
+      expiracion_reserva: null,
+    };
+    if (params.notasReservaFinal !== undefined) {
+      updatePayload.notas = params.notasReservaFinal;
+    }
+
+    // Confirmar de forma atómica únicamente si la reserva sigue pendiente_pago
+    const { data: reserva, error: reservaError } = await supabase
+      .from('reservas')
+      .update(updatePayload)
+      .eq('id', params.reservaId)
+      .eq('estado', 'pendiente_pago')
+      .select('id')
+      .maybeSingle();
+
+    if (reservaError) throw reservaError;
+    if (!reserva?.id) {
+      throw new Error('RESERVA_NO_PENDIENTE: la reserva ya fue confirmada, cancelada o expirada.');
+    }
+
+    const { error: pagoError } = await supabase
       .from('pagos_anticipos')
       .insert({
         reserva_id: params.reservaId,
@@ -815,24 +838,14 @@ export class BookingService {
         estado: params.estado || 'aprobado',
         revisado_por: params.revisadoPor || 'IA_GEMINI',
         notas_admin: params.notasAdmin || 'Auditado y aprobado automáticamente por IA',
-      })
-      .select()
-      .single();
+      });
 
-    if (pagoError) throw pagoError;
-
-    const { data: reserva, error: reservaError } = await supabase
-      .from('reservas')
-      .update({ estado: 'confirmada', expiracion_reserva: null })
-      .eq('id', params.reservaId)
-      .select()
-      .single();
-
-    if (reservaError) throw reservaError;
-    if (reserva?.id) {
-      notificarCambioReservas('UPDATE', { id: reserva.id });
+    if (pagoError) {
+      console.error('[BookingService] Error registrando fila en pagos_anticipos (reserva ya confirmada):', pagoError.message);
     }
-    return { pago, reserva };
+
+    notificarCambioReservas('UPDATE', { id: reserva.id });
+    return { reservaId: reserva.id };
   }
 
   /**
@@ -841,13 +854,17 @@ export class BookingService {
   static async liberarReservasExpiradas() {
     const ahora = new Date().toISOString();
     try {
-      const { data: expiradas } = await supabase
+      const { data: expiradas, error: errExp } = await supabase
         .from('reservas')
-        .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
+        .select('id, fecha_inicio, notas, clientes(nombre, telefono_wa)')
         .eq('estado', 'pendiente_pago')
         .not('expiracion_reserva', 'is', null)
         .lt('expiracion_reserva', ahora);
 
+      if (errExp) {
+        console.error('Error consultando reservas expiradas:', errExp.message);
+        return;
+      }
       if (!expiradas || expiradas.length === 0) return;
 
       for (const r of expiradas) {
@@ -856,24 +873,36 @@ export class BookingService {
         if (notas.includes('Agendado en cabina por:') || notas.includes('[SIN_EXPIRACION_PANEL]')) {
           continue;
         }
-        // Si la clienta ya envió el comprobante y la IA lo validó en revisión, NO se cancela
+        // Si la clienta ya envió el comprobante y está en revisión o validado, NO se cancela
         if (notas.includes('[COMPROBANTE_VALIDO_IA]') || notas.includes('[COMPROBANTE_RECIBIDO]')) {
           continue;
         }
 
         console.log(`[EXPIRACION] Liberando turno de reserva ${r.id} por falta de comprobante de anticipo`);
-        await supabase
+        const notasCancel = notas
+          ? `${notas} | [EXPIRADO] Cancelada automáticamente por superar el tiempo límite de anticipo`
+          : '[EXPIRADO] Cancelada automáticamente por superar el tiempo límite de anticipo';
+
+        const { data: cancelada, error: errCancel } = await supabase
           .from('reservas')
           .update({
             estado: 'cancelada',
-            notas: `${notas} | [EXPIRADO] Cancelada automáticamente por superar el tiempo límite de anticipo`,
+            notas: notasCancel,
           })
-          .eq('id', r.id);
+          .eq('id', r.id)
+          .eq('estado', 'pendiente_pago')
+          .select('id')
+          .maybeSingle();
+
+        if (errCancel || !cancelada?.id) {
+          if (errCancel) console.error(`[EXPIRACION] Error cancelando reserva ${r.id}:`, errCancel.message);
+          continue;
+        }
+
+        notificarCambioReservas('UPDATE', { id: r.id });
 
         // Enviar notificación por WhatsApp a la clienta
         const cliente = r.clientes as any;
-        const cancha = r.canchas as any;
-        const complejo = cancha?.complejos as any;
 
         if (cliente?.telefono_wa) {
           const horaStr = formatearFechaHora12h(r.fecha_inicio);

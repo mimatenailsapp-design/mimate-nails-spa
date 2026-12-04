@@ -131,27 +131,29 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
   "confianza": "ALTA" | "MEDIA" | "BAJA"
 };`;
 
-      // Lista de modelos ordenados por modernidad y precisión en visión (todos con capa gratuita en Google AI Studio)
-      const modelosDisponibles = [
-        process.env.GEMINI_MODEL,
-        'gemini-4-hydrogen',
-        'gemini-4-neon',
-        'gemini-flash-latest',
-        'gemini-3.8-flash',
-        'gemini-3.7-flash',
-        'gemini-3.6-flash',
-        'gemini-3.5-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3-flash-preview',
-        'gemini-2.5-flash',
-        'gemini-1.5-flash',
-      ].filter(Boolean) as string[];
+      // 1 modelo principal estable + 1 respaldo estable (máx. 2 intentos y presupuesto total de 20 s)
+      const modeloConfigurado = process.env.GEMINI_MODEL?.trim();
+      const modelosDisponibles = Array.from(
+        new Set(
+          modeloConfigurado
+            ? [modeloConfigurado, 'gemini-flash-latest']
+            : ['gemini-flash-latest', 'gemini-3.5-flash-lite']
+        )
+      ).slice(0, 2);
 
+      const BUDGET_TOTAL_MS = 20000;
+      const inicioMs = Date.now();
       let response: any = null;
       let ultimoError: any = null;
       let rawTextValidado = '';
 
       for (const modelo of modelosDisponibles) {
+        const tiempoRestanteMs = BUDGET_TOTAL_MS - (Date.now() - inicioMs);
+        if (tiempoRestanteMs < 1500) {
+          console.warn('⚠️ Presupuesto total de 20s agotado al auditar comprobante con Gemini.');
+          break;
+        }
+        const timeoutIntentoMs = Math.min(12000, tiempoRestanteMs);
         try {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent?key=${apiKey}`;
           response = await axios.post(
@@ -176,7 +178,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
                 ...(modelo.includes('gemini-4') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {}),
               },
             },
-            { headers: { 'Content-Type': 'application/json' }, timeout: 15000 }
+            { headers: { 'Content-Type': 'application/json' }, timeout: timeoutIntentoMs }
           );
 
           const parts = response?.data?.candidates?.[0]?.content?.parts || [];
@@ -190,7 +192,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
           }
         } catch (e: any) {
           ultimoError = e;
-          console.warn(`Aviso: Intento con ${modelo} no disponible (${e.response?.status || e.message}), probando siguiente modelo...`);
+          console.warn(`Aviso: Intento con ${modelo} no disponible (${e.response?.status || e.message}), probando respaldo...`);
         }
       }
 

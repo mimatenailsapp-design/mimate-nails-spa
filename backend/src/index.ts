@@ -275,6 +275,27 @@ const CACHE_BOOTSTRAP_TTL_MS = 15 * 1000;
 let spaBootstrapCache: { data: any; ts: number } | null = null;
 let spaConfigCache: { data: any; ts: number } | null = null;
 let ultimoCronRecordatoriosMs = 0;
+let ultimoLiberarExpiradasMs = 0;
+let cronTareasEnCurso = false;
+const INTERVALO_EXPIRACIONES_MS = 15 * 60 * 1000;
+
+async function ejecutarRutinaPeriodica(forzarExpiraciones: boolean = false) {
+  if (cronTareasEnCurso) {
+    return { omitidoPorCandado: true, enviadosDiaAntes: 0, enviadosMismoDia: 0, totalEnviados: 0 };
+  }
+  cronTareasEnCurso = true;
+  try {
+    const resultado = await ReminderService.procesarRecordatoriosProximos();
+    const ahora = Date.now();
+    if (forzarExpiraciones || ahora - ultimoLiberarExpiradasMs >= INTERVALO_EXPIRACIONES_MS) {
+      ultimoLiberarExpiradasMs = ahora;
+      await BookingService.liberarReservasExpiradas();
+    }
+    return resultado;
+  } finally {
+    cronTareasEnCurso = false;
+  }
+}
 
 // Endpoint de verificación segura de PIN por hash (con protección de fuerza bruta via rate limit)
 app.post('/api/auth/verify-pin', authLimiter, (req: Request, res: Response) => {
@@ -2990,12 +3011,11 @@ app.get(['/api/ping', '/api/health', '/health'], (req: Request, res: Response) =
 app.all('/api/cron/recordatorios', async (req: Request, res: Response) => {
   try {
     const ahoraMs = Date.now();
-    if (ahoraMs - ultimoCronRecordatoriosMs < 30 * 1000) {
+    if (ahoraMs - ultimoCronRecordatoriosMs < 60 * 1000) {
       return res.json({ status: 'ok', keep_alive: true, cached: true, timestamp: new Date().toISOString() });
     }
     ultimoCronRecordatoriosMs = ahoraMs;
-    const resultado = await ReminderService.procesarRecordatoriosProximos();
-    await BookingService.liberarReservasExpiradas();
+    const resultado = await ejecutarRutinaPeriodica(false);
     res.json({ status: 'ok', keep_alive: true, timestamp: new Date().toISOString(), ...resultado });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -3035,11 +3055,10 @@ const server = app.listen(PORT, async () => {
     console.error('❌ Error iniciando servicio de Baileys:', baileysErr);
   }
 
-  // Tarea periódica de recordatorios y limpieza de reservas expiradas
+  // Tarea periódica única (candado compartido con /api/cron/recordatorios; expiraciones cada 15 min)
   setInterval(async () => {
     try {
-      await ReminderService.procesarRecordatoriosProximos();
-      await BookingService.liberarReservasExpiradas();
+      await ejecutarRutinaPeriodica(false);
     } catch (e) {
       console.error('Error en tarea programada:', e);
     }

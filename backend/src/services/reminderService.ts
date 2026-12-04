@@ -1,8 +1,12 @@
 import { supabase } from '../config/supabase.js';
 import { BaileysService } from './baileysService.js';
-import { requiereAnticipoParaFecha, obtenerNombreRealManicurista, formatearFechaHora12h, COMPLEJO_COLUMNS_SIN_TOKEN } from './bookingService.js';
+import { requiereAnticipoParaFecha, obtenerNombreRealManicurista, formatearFechaHora12h } from './bookingService.js';
+
+const REMINDER_RESERVA_COLS =
+  'id, cliente_id, fecha_inicio, valor_anticipo_requerido, notas, canchas!inner(id, nombre, complejos!inner(id, slug, nombre, tipo_negocio, porcentaje_anticipo_minimo, monto_anticipo_fijo, whatsapp_phone_number_id)), clientes(nombre, telefono_wa)';
 
 export class ReminderService {
+  private static ejecutando = false;
   /**
    * Helper para formatear la hora en formato 12 horas con am / pm (ej: 9:30 am, 1:00 pm)
    */
@@ -31,14 +35,22 @@ export class ReminderService {
    *    NO se le vuelve a enviar ningún otro mensaje.
    */
   static async procesarRecordatoriosProximos() {
-    const resDiaAntes = await this.procesarRecordatoriosDiaAntes();
-    const resMismoDia = await this.procesarRecordatoriosMismoDia();
+    if (this.ejecutando) {
+      return { enviadosDiaAntes: 0, enviadosMismoDia: 0, totalEnviados: 0, omitidoPorCandado: true };
+    }
+    this.ejecutando = true;
+    try {
+      const resDiaAntes = await this.procesarRecordatoriosDiaAntes();
+      const resMismoDia = await this.procesarRecordatoriosMismoDia();
 
-    return {
-      enviadosDiaAntes: resDiaAntes.enviados,
-      enviadosMismoDia: resMismoDia.enviados,
-      totalEnviados: resDiaAntes.enviados + resMismoDia.enviados,
-    };
+      return {
+        enviadosDiaAntes: resDiaAntes.enviados,
+        enviadosMismoDia: resMismoDia.enviados,
+        totalEnviados: resDiaAntes.enviados + resMismoDia.enviados,
+      };
+    } finally {
+      this.ejecutando = false;
+    }
   }
 
   /**
@@ -90,10 +102,11 @@ export class ReminderService {
 
     const { data: reservas, error } = await supabase
       .from('reservas')
-      .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
+      .select(REMINDER_RESERVA_COLS)
       .eq('estado', 'confirmada')
       .gte('fecha_inicio', desdeIso)
-      .lte('fecha_inicio', hastaIso);
+      .lte('fecha_inicio', hastaIso)
+      .or('notas.is.null,notas.not.ilike.%[REC_ENVIADO]%');
 
     if (error || !reservas) return { enviados: 0 };
 
@@ -243,23 +256,37 @@ export class ReminderService {
         { id: `reagendar_cita_${primera.r.id}`, title: '📅 Cambiar Fecha' },
       ];
 
+      // Marcar [REC_ENVIADO] ANTES de enviar para impedir duplicados ante concurrencia; revertir si falla el envío
+      let marcadoOk = true;
+      for (const item of grupo) {
+        const { error: errMark } = await supabase
+          .from('reservas')
+          .update({ notas: `${item.notas} [REC_1_DIA] [REC_ENVIADO]`.trim() })
+          .eq('id', item.r.id);
+        if (errMark) {
+          console.error(`[Reminder] Error marcando [REC_1_DIA] en reserva ${item.r.id}:`, errMark.message);
+          marcadoOk = false;
+        }
+      }
+      if (!marcadoOk) continue;
+
       const enviadoExitoso = await this.enviarWhatsApp(
         primera.telefono,
         mensaje,
-        primera.complejo?.whatsapp_token,
-        primera.complejo?.whatsapp_phone_number_id,
+        undefined,
+        undefined,
         botonesOpciones
       );
 
       if (enviadoExitoso) {
-        // Marcar todas las citas del grupo para que no se envíe un segundo recordatorio
+        enviados += grupo.length;
+      } else {
         for (const item of grupo) {
           await supabase
             .from('reservas')
-            .update({ notas: `${item.notas} [REC_1_DIA] [REC_ENVIADO]`.trim() })
+            .update({ notas: item.notas || null })
             .eq('id', item.r.id);
         }
-        enviados += grupo.length;
       }
     }
 
@@ -273,6 +300,18 @@ export class ReminderService {
    */
   static async procesarRecordatoriosMismoDia() {
     const ahora = new Date();
+
+    // No consultar Supabase en madrugada ni noche (citas 8am-7pm -> recordatorio 3h antes solo entre 5am y 8pm)
+    const horaStr = new Intl.DateTimeFormat('es-CO', {
+      timeZone: 'America/Bogota',
+      hour: 'numeric',
+      hour12: false,
+    }).format(ahora);
+    const horaActualCol = parseInt(horaStr, 10);
+    if (horaActualCol < 5 || horaActualCol >= 20) {
+      return { enviados: 0 };
+    }
+
     const fechaHoyCol = this.obtenerFechaCol(ahora);
 
     // Ventana amplia en BD para capturar también citas con HORARIO_REAL cuyo db_fecha_inicio fue ajustado
@@ -281,10 +320,11 @@ export class ReminderService {
 
     const { data: reservas, error } = await supabase
       .from('reservas')
-      .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
+      .select(REMINDER_RESERVA_COLS)
       .eq('estado', 'confirmada')
       .gte('fecha_inicio', desdeIso)
-      .lte('fecha_inicio', hastaIso);
+      .lte('fecha_inicio', hastaIso)
+      .or('notas.is.null,notas.not.ilike.%[REC_ENVIADO]%');
 
     if (error || !reservas) return { enviados: 0 };
 
@@ -417,22 +457,37 @@ export class ReminderService {
         ];
       }
 
+      // Marcar [REC_ENVIADO] ANTES de enviar para impedir duplicados ante concurrencia; revertir si falla el envío
+      let marcadoOk = true;
+      for (const item of grupo) {
+        const { error: errMark } = await supabase
+          .from('reservas')
+          .update({ notas: `${item.notas} [REC_MISMO_DIA] [REC_ENVIADO]`.trim() })
+          .eq('id', item.r.id);
+        if (errMark) {
+          console.error(`[Reminder] Error marcando [REC_MISMO_DIA] en reserva ${item.r.id}:`, errMark.message);
+          marcadoOk = false;
+        }
+      }
+      if (!marcadoOk) continue;
+
       const enviadoExitoso = await this.enviarWhatsApp(
         primera.telefono,
         mensaje,
-        primera.complejo?.whatsapp_token,
-        primera.complejo?.whatsapp_phone_number_id,
+        undefined,
+        undefined,
         botonesOpciones
       );
 
       if (enviadoExitoso) {
+        enviados += grupo.length;
+      } else {
         for (const item of grupo) {
           await supabase
             .from('reservas')
-            .update({ notas: `${item.notas} [REC_MISMO_DIA] [REC_ENVIADO]`.trim() })
+            .update({ notas: item.notas || null })
             .eq('id', item.r.id);
         }
-        enviados += grupo.length;
       }
     }
 

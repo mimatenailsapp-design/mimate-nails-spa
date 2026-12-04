@@ -3,6 +3,8 @@ import { ReceiptVerificationService } from '../services/receiptVerificationServi
 import { AIReceptionistService, CitaActivaResumen, ContextoClientaCitas } from '../services/aiReceptionistService.js';
 import { NLUIntentService } from '../services/nluIntentService.js';
 import { supabase } from '../config/supabase.js';
+import { notificarCambioReservas } from '../services/realtimeService.js';
+import { SessionStoreService } from '../services/sessionStoreService.js';
 
 export interface InteractiveRow {
   id: string;
@@ -73,6 +75,27 @@ interface UserSession {
 
 const sesiones: Map<string, UserSession> = new Map();
 const REGEX_HORARIO_REAL_WA = /\[HORARIO_REAL:([^|\]]+)\|([^\]]+)\]/i;
+
+const RESERVA_COMPROBANTE_COLS =
+  'id, cancha_id, cliente_id, fecha_inicio, fecha_fin, estado, valor_total, valor_anticipo_requerido, notas, expiracion_reserva, canchas!inner(id, nombre, complejo_id), clientes(id, nombre, telefono_wa)';
+const RESERVA_COMPROBANTE_COLS_SIMPLE =
+  'id, cancha_id, cliente_id, fecha_inicio, fecha_fin, estado, valor_total, valor_anticipo_requerido, notas, expiracion_reserva, canchas(id, nombre, complejo_id), clientes(id, nombre, telefono_wa)';
+const RESERVA_RECORDATORIO_RESP_COLS =
+  'id, cancha_id, cliente_id, fecha_inicio, fecha_fin, estado, valor_total, valor_anticipo_requerido, notas, canchas!inner(id, nombre, complejo_id, complejos!inner(id, slug, nombre, tipo_negocio, direccion)), clientes(id, nombre, telefono_wa)';
+const RESERVA_MISMO_DIA_COLS =
+  'id, cancha_id, cliente_id, fecha_inicio, fecha_fin, estado, notas, canchas(id, nombre)';
+
+/**
+ * Concatena una nota nueva a las notas existentes de una reserva sin sobrescribir
+ * metadatos críticos ([HORARIO_REAL:...], Servicio:, Agendado en cabina por:, etc.).
+ */
+function anexarNotaReserva(notasActuales: string | null | undefined, nuevaNota: string): string {
+  const prev = String(notasActuales || '').trim();
+  const next = String(nuevaNota || '').trim();
+  if (!next) return prev;
+  if (!prev) return next;
+  return `${prev} | ${next}`;
+}
 
 function hidratarHorarioRealWa<T extends { fecha_inicio?: string; fecha_fin?: string; notas?: string | null }>(r: T): T {
   if (!r) return r;
@@ -242,9 +265,28 @@ export class WhatsAppFlow {
     mediaType?: string,
     directImageBuffer?: Buffer
   ): Promise<BotResponse> {
+    let session: UserSession | undefined;
     try {
       const ahora = Date.now();
-      let session = sesiones.get(telefono);
+      session = sesiones.get(telefono);
+
+      // Si no está en RAM (ej. tras reinicio del contenedor), hidratar 1 fila desde wa_sesiones
+      if (!session) {
+        const persistida = await SessionStoreService.obtener(telefono);
+        if (persistida) {
+          session = {
+            paso: (persistida.paso as UserSession['paso']) || 'INICIO',
+            complejoId: persistida.complejoId,
+            reservaId: persistida.reservaId,
+            linkEnviado: persistida.linkEnviado,
+            linkEnviadoAt: persistida.linkEnviadoAt,
+            fechaSeleccionada: persistida.datosJson?.fechaSeleccionada,
+            nombreCliente: persistida.datosJson?.nombreCliente,
+            ultimoMensaje: persistida.ultimoMensaje,
+          };
+          sesiones.set(telefono, session);
+        }
+      }
 
       // Obtener complejo asignado
       const complejo = complejoDirecto || (await BookingService.getComplejos())[0];
@@ -786,6 +828,24 @@ export class WhatsAppFlow {
       return {
         texto: '👋 ¡Hola! Ocurrió una pequeña interrupción en nuestro sistema. Por favor escribe *HOLA* o *MENU* para continuar.',
       };
+    } finally {
+      if (session) {
+        SessionStoreService.guardarConversacion(telefono, {
+          paso: session.paso,
+          complejoId: session.complejoId,
+          reservaId: session.reservaId,
+          linkEnviado: session.linkEnviado,
+          linkEnviadoAt: session.linkEnviadoAt,
+          datosJson:
+            session.fechaSeleccionada || session.nombreCliente
+              ? {
+                  fechaSeleccionada: session.fechaSeleccionada,
+                  nombreCliente: session.nombreCliente,
+                }
+              : null,
+          ultimoMensaje: session.ultimoMensaje,
+        });
+      }
     }
   }
 
@@ -1746,12 +1806,28 @@ export class WhatsAppFlow {
         // Solo aquí queda pendiente de aprobación manual por la administración
         if (analisis.es_sospechoso_fraude || analisis.confianza === 'BAJA') {
           const motivos = analisis.indicios_fraude.join(', ') || 'Inconsistencia tipográfica o formato dudoso';
-          await supabase
+          const { data: resActual } = await supabase
             .from('reservas')
-            .update({ notas: `⚠️ [COMPROBANTE_DUDOSO_REVISION_MANUAL] ${motivos} - ${analisis.explicacion}` })
+            .select('notas')
+            .eq('id', session.reservaId)
+            .maybeSingle();
+
+          const { error: errUpdDudoso } = await supabase
+            .from('reservas')
+            .update({
+              expiracion_reserva: null,
+              notas: anexarNotaReserva(
+                resActual?.notas,
+                `[COMPROBANTE_RECIBIDO] ⚠️ [COMPROBANTE_DUDOSO_REVISION_MANUAL] ${motivos} - ${analisis.explicacion}`
+              ),
+            })
             .eq('id', session.reservaId);
 
-          await supabase
+          if (errUpdDudoso) {
+            console.error('[ESPERA_PAGO] Error actualizando reserva dudosa:', errUpdDudoso.message);
+          }
+
+          const { error: errPagoDudoso } = await supabase
             .from('pagos_anticipos')
             .insert({
               reserva_id: session.reservaId,
@@ -1764,10 +1840,14 @@ export class WhatsAppFlow {
               notas_admin: `Comprobante dudoso en forma: ${motivos} - ${analisis.explicacion}`,
             });
 
+          if (errPagoDudoso) {
+            console.error('[ESPERA_PAGO] Error insertando pago dudoso:', errPagoDudoso.message);
+          }
+
           return {
             texto: `📸 *¡Comprobante recibido en revisión especial!* ⏳\n\n` +
               `Detectamos que el comprobante enviado presenta un aspecto visual o formato que requiere validación por parte del equipo del spa (${motivos}).\n\n` +
-              `🔒 Tu turno sigue apartado temporalmente mientras *la administración de ${complejo.nombre} revisa el abono en la cuenta bancaria.* Te notificaremos en breves minutos 💕💅.`,
+              `🔒 Tu turno sigue apartado y protegido (expiración pausada) mientras *la administración de ${complejo.nombre} revisa el abono en la cuenta bancaria.* Te notificaremos en breves minutos 💕💅.`,
           };
         }
 
@@ -1782,16 +1862,37 @@ export class WhatsAppFlow {
           }
         }
 
-        // Confirmar automáticamente el abono y la reserva
-        await BookingService.registrarPagoAnticipo({
-          reservaId: session.reservaId,
-          metodo: 'nequi',
-          monto: analisis.monto_detectado || anticipoRequerido,
-          referencia: refFinal,
-          estado: 'aprobado',
-          revisadoPor: 'IA_GEMINI',
-          notasAdmin: `Auditado y aprobado automáticamente por IA (3 filtros superados): ${analisis.explicacion}`,
-        });
+        // Confirmar automáticamente el abono y la reserva (preservando notas y validando resultado en BD)
+        const { data: resNotas } = await supabase
+          .from('reservas')
+          .select('notas')
+          .eq('id', session.reservaId)
+          .maybeSingle();
+
+        try {
+          await BookingService.registrarPagoAnticipo({
+            reservaId: session.reservaId,
+            metodo: 'nequi',
+            monto: analisis.monto_detectado || anticipoRequerido,
+            referencia: refFinal,
+            estado: 'aprobado',
+            revisadoPor: 'IA_GEMINI',
+            notasAdmin: `Auditado y aprobado automáticamente por IA (3 filtros superados): ${analisis.explicacion}`,
+            notasReservaFinal: anexarNotaReserva(
+              resNotas?.notas,
+              `[COMPROBANTE_RECIBIDO] [COMPROBANTE_VALIDO_IA] [CONFIRMADA_AUTOMATICA_IA] Ref: ${refFinal}`
+            ),
+          });
+        } catch (errConf: any) {
+          console.error('[ESPERA_PAGO] Error confirmando reserva en BD:', errConf?.message || errConf);
+          return {
+            texto:
+              `📸 *Recibimos tu comprobante válido*, pero en este momento no pudimos actualizar automáticamente el estado de tu turno en la agenda.\n\n` +
+              `👩‍💼 Una encargada del spa lo verificará y confirmará manualmente en breves minutos. ¡No vuelvas a transferir! 💕`,
+            pausarBot: true,
+            esDerivacionAsesor: true,
+          };
+        }
 
         session.reservaId = undefined;
         session.paso = 'INICIO';
@@ -1817,10 +1918,26 @@ export class WhatsAppFlow {
     // ==============================================================================
     // CASO 2: EL CLIENTE ESCRIBIÓ TEXTO O CÓDIGO MANUAL (DERIVACIÓN A OPCIÓN A)
     // ==============================================================================
-    await supabase
+    const { data: resManual } = await supabase
       .from('reservas')
-      .update({ notas: `Cliente reportó pago manual vía texto: "${input}". Pendiente de verificación por administrador.` })
+      .select('notas')
+      .eq('id', session.reservaId)
+      .maybeSingle();
+
+    const { error: errManual } = await supabase
+      .from('reservas')
+      .update({
+        expiracion_reserva: null,
+        notas: anexarNotaReserva(
+          resManual?.notas,
+          `[COMPROBANTE_RECIBIDO] Cliente reportó pago manual vía texto: "${input}". Pendiente de verificación por administrador.`
+        ),
+      })
       .eq('id', session.reservaId);
+
+    if (errManual) {
+      console.error('[ESPERA_PAGO] Error guardando reporte manual de pago:', errManual.message);
+    }
 
     return {
       texto: `📄 *Datos de pago registrados: "${input}"*\n\n` +
@@ -1843,47 +1960,54 @@ export class WhatsAppFlow {
     texto?: string,
     directImageBuffer?: Buffer
   ): Promise<BotResponse | null> {
-    // 1. Buscar si el cliente tiene una reserva pendiente de anticipo (priorizando la más reciente por teléfono)
+    // 1. Buscar la clienta en SQL con filtro exacto (sin descargar toda la tabla clientes)
     let reservaTarget: any = null;
+    let esRecienExpirada = false;
     const cleanTel = telefono.replace(/\D/g, '');
-    const ultimos10 = cleanTel.slice(-10);
+    const esLid = esIdentificadorLid(telefono) || cleanTel.length >= 14;
+    const conPais = !esLid && cleanTel.length === 10 && cleanTel.startsWith('3') ? `57${cleanTel}` : cleanTel;
+    const sinPais = !esLid && conPais.startsWith('57') && conPais.length === 12 ? conPais.slice(2) : cleanTel;
 
-    const { data: clientes } = await supabase
-      .from('clientes')
-      .select('id, telefono_wa, email');
+    const filtroClientes = esLid
+      ? `email.eq.lid:${cleanTel},telefono_wa.eq.${cleanTel}`
+      : Array.from(new Set([conPais, sinPais, `+${conPais}`].filter((v) => v.length >= 10)))
+          .map((v) => `telefono_wa.eq.${v}`)
+          .join(',');
 
-    const clienteIds = (clientes || [])
-      .filter((c) => {
-        const lidGuardado = extraerDigitosLid(c.email);
-        if (lidGuardado && lidGuardado === cleanTel) return true;
-        if (!c.telefono_wa) return false;
-        const cClean = String(c.telefono_wa).replace(/\D/g, '');
-        return (
-          cClean === cleanTel ||
-          (ultimos10.length === 10 &&
-            cClean.length <= 13 &&
-            (cClean.includes(ultimos10) || ultimos10.includes(cClean)))
-        );
-      })
-      .map((c) => c.id);
+    let clienteIds: string[] = [];
+    if (filtroClientes) {
+      const { data: clientes, error: errClientes } = await supabase
+        .from('clientes')
+        .select('id, nombre, telefono_wa')
+        .or(filtroClientes)
+        .limit(10);
+
+      if (errClientes) {
+        console.error('[RECEPCION_COMPROBANTE] Error consultando cliente:', errClientes.message);
+      } else {
+        clienteIds = (clientes || []).map((c) => c.id);
+      }
+    }
 
     if (clienteIds.length > 0) {
       let { data: reservas, error: errRes } = await supabase
         .from('reservas')
-        .select('*, canchas!inner(*), clientes(*)')
+        .select(RESERVA_COMPROBANTE_COLS)
         .in('cliente_id', clienteIds)
         .eq('canchas.complejo_id', complejo.id)
         .eq('estado', 'pendiente_pago')
-        .order('creado_en', { ascending: false });
+        .order('creado_en', { ascending: false })
+        .limit(5);
 
       if (errRes) {
         console.error('[RECEPCION_COMPROBANTE] Error buscando por canchas.complejo_id:', errRes.message);
         const { data: resFallback } = await supabase
           .from('reservas')
-          .select('*, canchas(*), clientes(*)')
+          .select(RESERVA_COMPROBANTE_COLS_SIMPLE)
           .in('cliente_id', clienteIds)
           .eq('estado', 'pendiente_pago')
-          .order('creado_en', { ascending: false });
+          .order('creado_en', { ascending: false })
+          .limit(5);
         reservas = resFallback;
       }
 
@@ -1897,11 +2021,30 @@ export class WhatsAppFlow {
     if (!reservaTarget && session.reservaId) {
       const { data } = await supabase
         .from('reservas')
-        .select('*, canchas(*), clientes(*)')
+        .select(RESERVA_COMPROBANTE_COLS_SIMPLE)
         .eq('id', session.reservaId)
         .eq('estado', 'pendiente_pago')
         .maybeSingle();
       if (data) reservaTarget = hidratarHorarioRealWa(data);
+    }
+
+    // Fallback de reactivación: si envió comprobante de una pre-reserva recién expirada (últimas 2 h)
+    if (!reservaTarget && directImageBuffer && clienteIds.length > 0) {
+      const hace2HorasIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      const { data: expiradasRecientes } = await supabase
+        .from('reservas')
+        .select(RESERVA_COMPROBANTE_COLS_SIMPLE)
+        .in('cliente_id', clienteIds)
+        .eq('estado', 'cancelada')
+        .ilike('notas', '%[EXPIRADO]%')
+        .gte('creado_en', hace2HorasIso)
+        .order('creado_en', { ascending: false })
+        .limit(1);
+
+      if (expiradasRecientes && expiradasRecientes.length > 0) {
+        reservaTarget = hidratarHorarioRealWa(expiradasRecientes[0]);
+        esRecienExpirada = true;
+      }
     }
 
     // Si no tiene reserva pendiente y no envió multimedia, continuar el flujo normal
@@ -1986,15 +2129,38 @@ export class WhatsAppFlow {
       // ÚNICO CASO QUE QUEDA PENDIENTE DE APROBACIÓN MANUAL
       if (analisis.es_sospechoso_fraude || analisis.confianza === 'BAJA') {
         const indicios = analisis.indicios_fraude.join(', ') || 'Inconsistencia visual o formato dudoso';
-        await supabase
+        const notasDudoso = anexarNotaReserva(
+          reservaTarget.notas,
+          `[COMPROBANTE_RECIBIDO] ⚠️ [COMPROBANTE_DUDOSO_REVISION_MANUAL] ${indicios} - ${analisis.explicacion}`
+        );
+
+        const updateDudosoPayload: Record<string, any> = {
+          expiracion_reserva: null,
+          notas: notasDudoso,
+        };
+        if (esRecienExpirada) {
+          updateDudosoPayload.estado = 'pendiente_pago';
+        }
+
+        const { error: errUpdDudoso } = await supabase
           .from('reservas')
-          .update({
-            expiracion_reserva: null,
-            notas: `⚠️ [COMPROBANTE_DUDOSO_REVISION_MANUAL] ${indicios} - ${analisis.explicacion}`,
-          })
+          .update(updateDudosoPayload)
           .eq('id', reservaTarget.id);
 
-        await supabase
+        if (errUpdDudoso) {
+          console.error('[RECEPCION_COMPROBANTE] Error actualizando reserva dudosa:', errUpdDudoso.message);
+          if (errUpdDudoso.code === '23P01') {
+            return {
+              texto:
+                `📸 Recibimos tu comprobante, pero el horario que habías pre-apartado ya fue tomado por otra clienta tras vencer el límite de 30 minutos.\n\n` +
+                `👩‍💼 Una encargada del spa te atenderá enseguida para verificar tu pago y asignarte un nuevo horario sin que pierdas tu abono 💕`,
+              pausarBot: true,
+              esDerivacionAsesor: true,
+            };
+          }
+        }
+
+        const { error: errPagoDudoso } = await supabase
           .from('pagos_anticipos')
           .insert({
             reserva_id: reservaTarget.id,
@@ -2007,6 +2173,12 @@ export class WhatsAppFlow {
             revisado_por: 'PENDIENTE_ADMIN',
           });
 
+        if (errPagoDudoso) {
+          console.error('[RECEPCION_COMPROBANTE] Error insertando pago dudoso:', errPagoDudoso.message);
+        }
+
+        notificarCambioReservas('UPDATE', { id: reservaTarget.id });
+
         return {
           texto: `📸 *¡Comprobante recibido en revisión especial!* ⏳\n\n` +
             `Detectamos que el soporte de pago enviado presenta un formato o aspecto visual que requiere validación manual por parte del equipo del spa (${indicios}).\n\n` +
@@ -2015,7 +2187,7 @@ export class WhatsAppFlow {
       }
 
       // CASO 2.6: LA IA CONFIRMA QUE EL COMPROBANTE ES VÁLIDO (3 FILTROS SUPERADOS Y AUTÉNTICO)
-      // -> CONFIRMAR EL ABONO DIRECTAMENTE Y CONFIRMAR LA CITA AUTOMÁTICAMENTE (NO ESPERAR APROBACIÓN MANUAL)
+      // -> CONFIRMAR LA RESERVA DE FORMA ATÓMICA PRIMERO Y SOLO RESPONDER CONFIRMADA SI SE ACTUALIZÓ EN BD
       const refFinal = analisis.referencia_detectada || `IA_${Date.now()}`;
       if (analisis.referencia_detectada) {
         const yaUsada = await ReceiptVerificationService.esReferenciaDuplicada(analisis.referencia_detectada);
@@ -2027,9 +2199,55 @@ export class WhatsAppFlow {
       }
 
       const abonoMonto = analisis.monto_detectado || anticipoRequerido;
+      const estadoEsperado = esRecienExpirada ? 'cancelada' : 'pendiente_pago';
+      const notaConfirmacion = `[COMPROBANTE_RECIBIDO] [COMPROBANTE_VALIDO_IA] [CONFIRMADA_AUTOMATICA_IA] Ref: ${refFinal} - Abono: ${abonoMonto} COP`;
 
-      // 1. Confirmar abono directamente como APROBADO
-      await supabase
+      // 1. Confirmar la reserva de forma atómica verificando estado previo y resultado
+      const { data: reservaActualizada, error: errConfirm } = await supabase
+        .from('reservas')
+        .update({
+          estado: 'confirmada',
+          expiracion_reserva: null,
+          notas: anexarNotaReserva(reservaTarget.notas, notaConfirmacion),
+        })
+        .eq('id', reservaTarget.id)
+        .eq('estado', estadoEsperado)
+        .select('id')
+        .maybeSingle();
+
+      if (errConfirm) {
+        console.error('[RECEPCION_COMPROBANTE] Error confirmando reserva en BD:', errConfirm.code, errConfirm.message);
+        if (errConfirm.code === '23P01') {
+          return {
+            texto:
+              `📸 *Recibimos tu comprobante válido*, pero el turno que habías pre-apartado acaba de ser ocupado tras vencer el tiempo límite.\n\n` +
+              `👩‍💼 Una encargada del spa te atenderá enseguida para reagendarte con prioridad usando este mismo abono. ¡No vuelvas a transferir! 💕`,
+            pausarBot: true,
+            esDerivacionAsesor: true,
+          };
+        }
+        return {
+          texto:
+            `📸 *Recibimos tu comprobante válido*, pero tuvimos un inconveniente técnico al actualizar la agenda automáticamente.\n\n` +
+            `👩‍💼 Una encargada del spa confirmará tu cita manualmente en breves minutos. ¡No vuelvas a transferir! 💕`,
+          pausarBot: true,
+          esDerivacionAsesor: true,
+        };
+      }
+
+      if (!reservaActualizada?.id) {
+        console.warn('[RECEPCION_COMPROBANTE] 0 filas actualizadas al confirmar reserva:', reservaTarget.id);
+        return {
+          texto:
+            `📸 *Recibimos tu comprobante*, pero el estado de tu reserva cambió mientras lo procesábamos.\n\n` +
+            `👩‍💼 Una encargada del spa revisará tu cita de inmediato para confirmarte. ¡No vuelvas a transferir! 💕`,
+          pausarBot: true,
+          esDerivacionAsesor: true,
+        };
+      }
+
+      // 2. Registrar el pago aprobado (sin .select() para no generar egress innecesario)
+      const { error: errPago } = await supabase
         .from('pagos_anticipos')
         .insert({
           reserva_id: reservaTarget.id,
@@ -2042,15 +2260,11 @@ export class WhatsAppFlow {
           notas_admin: `Auditado y aprobado automáticamente por IA (3 filtros superados): ${analisis.explicacion}`,
         });
 
-      // 2. Confirmar la reserva directamente (pasa de pendiente_pago a confirmada automáticamente)
-      await supabase
-        .from('reservas')
-        .update({
-          estado: 'confirmada',
-          expiracion_reserva: null,
-          notas: `[CONFIRMADA_AUTOMATICA_IA] Ref: ${refFinal} - Abono: ${abonoMonto} COP. ${reservaTarget.notas || ''}`.trim(),
-        })
-        .eq('id', reservaTarget.id);
+      if (errPago) {
+        console.error('[RECEPCION_COMPROBANTE] Error registrando pago en pagos_anticipos (reserva ya confirmada):', errPago.message);
+      }
+
+      notificarCambioReservas('UPDATE', { id: reservaTarget.id });
 
       session.reservaId = undefined;
       session.paso = 'INICIO';
@@ -2093,17 +2307,25 @@ export class WhatsAppFlow {
     if (texto) {
       const tLower = texto.toLowerCase().trim();
 
-      // Si el cliente pide explícitamente cancelar la pre-reserva
-      if (tLower === 'cancelar' || tLower === 'cancelo' || tLower === 'cancelar cita' || tLower === '2') {
-        const notasActuales = reservaTarget.notas || '';
-        await supabase
+      // Si el cliente pide explícitamente cancelar la pre-reserva (se exige palabra explícita, nunca "2")
+      if (tLower === 'cancelar' || tLower === 'cancelo' || tLower === 'cancelar cita') {
+        const { error: errCancel } = await supabase
           .from('reservas')
           .update({
             estado: 'cancelada',
-            notas: `${notasActuales} [CANCELADA_POR_CLIENTA]`.trim(),
+            notas: anexarNotaReserva(reservaTarget.notas, '[CANCELADA_POR_CLIENTA]'),
           })
-          .eq('id', reservaTarget.id);
+          .eq('id', reservaTarget.id)
+          .eq('estado', 'pendiente_pago');
 
+        if (errCancel) {
+          console.error('[RECEPCION_COMPROBANTE] Error cancelando pre-reserva:', errCancel.message);
+          return {
+            texto: `⚠️ No pudimos cancelar la pre-reserva en este momento. Por favor intenta de nuevo en unos segundos o escribe *ASESOR* 💕.`,
+          };
+        }
+
+        notificarCambioReservas('UPDATE', { id: reservaTarget.id });
         session.reservaId = undefined;
         session.paso = 'INICIO';
 
@@ -2281,8 +2503,7 @@ export class WhatsAppFlow {
 
       if (
         textoLimpio === '3' ||
-        textoLimpio.startsWith('3') ||
-        textoLimpio.includes('3️⃣') ||
+        textoLimpio === '3️⃣' ||
         textoLimpio.includes('cambiar fecha') ||
         textoLimpio.includes('cambio de fecha') ||
         textoLimpio.includes('reagendar') ||
@@ -2293,18 +2514,14 @@ export class WhatsAppFlow {
       ) {
         esReagendar = true;
       } else if (
-        textoLimpio === '2' ||
-        textoLimpio.startsWith('2') ||
-        textoLimpio.includes('2️⃣') ||
-        textoLimpio.includes('cancel') || // cancelar, cancelo, cancelacion, cancelada
+        textoLimpio.includes('cancel') || // cancelar, cancelo, cancelacion, cancelada (nunca "2" ni startsWith("2"))
         textoLimpio.includes('no puedo ir') ||
         textoLimpio.includes('no voy a poder')
       ) {
         esCancelar = true;
       } else if (
         textoLimpio === '1' ||
-        textoLimpio.startsWith('1') ||
-        textoLimpio.includes('1️⃣') ||
+        textoLimpio === '1️⃣' ||
         textoLimpio.includes('confirm') || // confirmar, confirmo, confirmada, confirmado, si confirmo, reconfirmar
         textoLimpio.includes('asist') ||  // asistire, asisto, voy a asistir
         textoLimpio === 'si' ||
@@ -2334,7 +2551,7 @@ export class WhatsAppFlow {
     if (idDirecto) {
       const { data } = await supabase
         .from('reservas')
-        .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
+        .select(RESERVA_RECORDATORIO_RESP_COLS)
         .eq('id', idDirecto)
         .maybeSingle();
       reserva = data;
@@ -2342,38 +2559,30 @@ export class WhatsAppFlow {
 
     if (!reserva) {
       const cleanTel = telefono.replace(/\D/g, '');
-      const ultimos10 = cleanTel.slice(-10);
-      const telVariaciones = Array.from(new Set([
-        telefono,
-        cleanTel,
-        cleanTel.startsWith('57') ? cleanTel.slice(2) : `57${cleanTel}`,
-        `+${cleanTel}`,
-        `+57${ultimos10}`,
-        ultimos10,
-      ]));
+      const esLid = esIdentificadorLid(telefono) || cleanTel.length >= 14;
+      const conPais = !esLid && cleanTel.length === 10 && cleanTel.startsWith('3') ? `57${cleanTel}` : cleanTel;
+      const sinPais = !esLid && conPais.startsWith('57') && conPais.length === 12 ? conPais.slice(2) : cleanTel;
 
-      const { data: clientes } = await supabase
-        .from('clientes')
-        .select('id, telefono_wa, email');
+      const filtroClientes = esLid
+        ? `email.eq.lid:${cleanTel},telefono_wa.eq.${cleanTel}`
+        : Array.from(new Set([conPais, sinPais, `+${conPais}`].filter((v) => v.length >= 10)))
+            .map((v) => `telefono_wa.eq.${v}`)
+            .join(',');
 
-      const clienteIds = (clientes || [])
-        .filter((c) => {
-          const lidGuardado = extraerDigitosLid(c.email);
-          if (lidGuardado && lidGuardado === cleanTel) return true;
-          if (!c.telefono_wa) return false;
-          const cClean = String(c.telefono_wa).replace(/\D/g, '');
-          return (
-            telVariaciones.includes(c.telefono_wa) ||
-            telVariaciones.includes(cClean) ||
-            (ultimos10.length === 10 && cClean.length <= 13 && cClean.slice(-10) === ultimos10)
-          );
-        })
-        .map((c) => c.id);
+      let clienteIds: string[] = [];
+      if (filtroClientes) {
+        const { data: clientes } = await supabase
+          .from('clientes')
+          .select('id, nombre, telefono_wa')
+          .or(filtroClientes)
+          .limit(10);
+        clienteIds = (clientes || []).map((c) => c.id);
+      }
 
       if (clienteIds.length > 0) {
         const { data: proxReservas } = await supabase
           .from('reservas')
-          .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
+          .select(RESERVA_RECORDATORIO_RESP_COLS)
           .in('cliente_id', clienteIds)
           .eq('canchas.complejo_id', complejo.id)
           .neq('estado', 'cancelada')
@@ -2386,7 +2595,7 @@ export class WhatsAppFlow {
         } else {
           const { data: altReservas } = await supabase
             .from('reservas')
-            .select(`*, canchas!inner(*, complejos!inner(${COMPLEJO_COLUMNS_SIN_TOKEN})), clientes(*)`)
+            .select(RESERVA_RECORDATORIO_RESP_COLS)
             .in('cliente_id', clienteIds)
             .neq('estado', 'cancelada')
             .gte('fecha_inicio', new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString())
@@ -2456,7 +2665,7 @@ export class WhatsAppFlow {
       const hastaIso = new Date(dtCita.getTime() + 12 * 60 * 60 * 1000).toISOString();
       const { data: citasCoincidentes } = await supabase
         .from('reservas')
-        .select('*, canchas(*)')
+        .select(RESERVA_MISMO_DIA_COLS)
         .eq('cliente_id', reserva.cliente_id)
         .neq('estado', 'cancelada')
         .gte('fecha_inicio', desdeIso)

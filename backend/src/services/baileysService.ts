@@ -23,6 +23,7 @@ import { WhatsAppFlow, BotResponse } from '../bot/whatsappFlow.js';
 import { AIReceptionistService } from './aiReceptionistService.js';
 import { BookingService, Complejo, esIdentificadorLid, extraerDigitosLid } from './bookingService.js';
 import { BotExclusionsService } from './botExclusionsService.js';
+import { SessionStoreService } from './sessionStoreService.js';
 import { supabase } from '../config/supabase.js';
 
 export class BaileysService {
@@ -92,28 +93,35 @@ export class BaileysService {
   public static silenciarChatTemporalmente(tel: string, motivo: string): void {
     const clave = this.claveSilencio(tel);
     if (!clave) return;
-    this.silenciosTemporales.set(clave, Date.now() + this.SILENCIO_HUMANO_MS);
+    const expiraMs = Date.now() + this.SILENCIO_HUMANO_MS;
+    this.silenciosTemporales.set(clave, expiraMs);
+    SessionStoreService.guardarSilencio(clave, expiraMs);
     this.addDebugEvent('BOT_SILENCIADO_TEMPORAL', { telefono: clave, motivo });
     console.log(`[Baileys] 🤫 Bot silenciado temporalmente para ${clave} (${motivo}) por ${this.SILENCIO_HUMANO_MS / 3600000} h.`);
   }
 
   public static reactivarChat(tel: string): void {
     const clave = this.claveSilencio(tel);
-    if (this.silenciosTemporales.delete(clave)) {
+    const existia = this.silenciosTemporales.delete(clave);
+    SessionStoreService.guardarSilencio(clave, null);
+    if (existia) {
       this.addDebugEvent('BOT_REACTIVADO', { telefono: clave });
       console.log(`[Baileys] 🔊 Bot reactivado para ${clave}.`);
     }
   }
 
-  public static estaSilenciadoTemporalmente(tel: string): boolean {
+  public static async estaSilenciadoTemporalmente(tel: string): Promise<boolean> {
     const clave = this.claveSilencio(tel);
     const exp = this.silenciosTemporales.get(clave);
-    if (!exp) return false;
-    if (Date.now() > exp) {
-      this.silenciosTemporales.delete(clave);
-      return false;
+    if (exp) {
+      if (Date.now() > exp) {
+        this.silenciosTemporales.delete(clave);
+        SessionStoreService.guardarSilencio(clave, null);
+        return false;
+      }
+      return true;
     }
-    return true;
+    return await SessionStoreService.estaSilenciado(clave);
   }
   private static mensajeStore = new Map<string, proto.IMessage>();
   private static readonly MAX_MENSAJE_STORE = 1500;
@@ -1008,8 +1016,8 @@ export class BaileysService {
                 typeof rawTs === 'object' && rawTs !== null && 'low' in rawTs
                   ? Number(rawTs.low)
                   : Number(rawTs || 0);
-              // Ignorar historial antiguo (>10 min), pero sí atender mensajes offline recientes tras despertar de Render
-              if (tsSeg > 0 && ahoraSeg - tsSeg > 600) {
+              // Ignorar historial antiguo (>30 min), pero sí atender mensajes/comprobantes offline recientes tras reconexión o despertar de Render
+              if (tsSeg > 0 && ahoraSeg - tsSeg > 1800) {
                 continue;
               }
             }
@@ -1287,7 +1295,7 @@ export class BaileysService {
     }
 
     // 4B. SILENCIO TEMPORAL: una persona (admin / especialista) está atendiendo este chat, el bot no interviene
-    if (!m.key.fromMe && this.estaSilenciadoTemporalmente(telefonoLimpio)) {
+    if (!m.key.fromMe && (await this.estaSilenciadoTemporalmente(telefonoLimpio))) {
       this.addDebugEvent('IGNORADO_SILENCIO_TEMPORAL', { telefonoLimpio });
       console.log(`[Baileys] 🤫 Mensaje de ${telefonoLimpio} ignorado (chat en atención humana temporal).`);
       return;
