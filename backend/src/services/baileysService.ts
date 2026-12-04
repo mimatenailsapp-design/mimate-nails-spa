@@ -1,7 +1,6 @@
 import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
-  fetchLatestBaileysVersion,
   WASocket,
   proto,
   WAMessage,
@@ -66,7 +65,6 @@ export class BaileysService {
   private static ultimoEventoEntranteMs = 0;
   private static conectadoDesdeMs = 0;
   private static intentosReconexion = 0;
-  private static waVersionCache: [number, number, number] | null = null;
   private static reconectarTimeout: NodeJS.Timeout | null = null;
   private static unsubProcess: (() => void) | null = null;
   private static colasPorChat = new Map<string, Promise<void>>();
@@ -408,36 +406,19 @@ export class BaileysService {
       const { state, saveCreds } = this.authHandle;
       const stats = this.authHandle.getStats();
 
-      // Obtener versión vigente de WhatsApp Web (evita rechazo 405 cuando la versión embebida en 6.7.24 caduca)
-      if (!this.waVersionCache) {
-        try {
-          const { version } = await Promise.race([
-            fetchLatestBaileysVersion(),
-            new Promise<{ version: [number, number, number] | null }>((resolve) =>
-              setTimeout(() => resolve({ version: null }), 8000)
-            ),
-          ]);
-          if (version) this.waVersionCache = version;
-        } catch (vErr: any) {
-          console.warn('[Baileys] No se pudo consultar fetchLatestBaileysVersion, usando versión por defecto:', vErr?.message || vErr);
-        }
-      }
-
       console.log('\n======================================================');
-      console.log('🤖 INICIANDO SERVICIO DE BAILEYS (WHATSAPP - FASE 1)');
+      console.log('🤖 INICIANDO SERVICIO DE BAILEYS v7 (WHATSAPP - FASE 1)');
       console.log(`🔒 Instancia dueña: ${InstanceLockService.getOwnerId()}`);
-      console.log(`📦 Versión protocolo WA Web: ${this.waVersionCache ? this.waVersionCache.join('.') : 'embebida'}`);
       console.log(`💾 Auth state en RAM: ${stats.cachedKeys} llaves (db=${stats.dbEnabled})`);
       console.log('======================================================\n');
 
       this.statusConexion = 'CONECTANDO';
 
-      // Configuración limpia de Baileys 6.7.24:
+      // Configuración limpia de Baileys v7.0.1:
+      // - Usa la versión de protocolo embebida en v7 (sin fetchLatestBaileysVersion desfasado)
+      // - Soporte nativo de LIDs (remoteJidAlt + signalRepository.lidMapping + wa_auth_keys)
       // - markOnlineOnConnect: false -> el celular del spa sigue recibiendo notificaciones
-      // - fireInitQueries: true (comportamiento oficial de Baileys, sin IQs caseros)
-      // - Sin noopPlaceholderCache falso ni ev.flush() forzado
       const currentSocket = makeWASocket({
-        ...(this.waVersionCache ? { version: this.waVersionCache } : {}),
         auth: state,
         logger: pino({ level: 'warn' }),
         browser: Browsers.windows('Desktop'),
@@ -702,15 +683,21 @@ export class BaileysService {
         messageContent.deviceSentMessage?.message;
     }
 
-    // Si viene de un LID pero trae senderPn / participantPn / remoteJidAlt / participant con teléfono real, mapearlo
+    // Resolución nativa de LID en Baileys v7: remoteJidAlt / participantAlt / signalRepository.lidMapping
     if (isLidUser(normalizedJid)) {
       const lidRaw = normalizedJid.split('@')[0].replace(/\D/g, '');
-      const candidatosPn = [
-        (m.key as any)?.remoteJidAlt,
-        m.key?.senderPn,
-        m.key?.participantPn,
-        m.key?.participant,
+      const candidatosPn: Array<string | null | undefined> = [
+        m.key.remoteJidAlt,
+        m.key.participantAlt,
+        m.key.participant,
       ];
+
+      // Consultar el store nativo lidMapping de Baileys v7 (0 llamadas a red/BD)
+      try {
+        const pnNativo = await (this.socket as any)?.signalRepository?.lidMapping?.getPNForLID?.(normalizedJid);
+        if (pnNativo) candidatosPn.unshift(String(pnNativo));
+      } catch {}
+
       for (const cand of candidatosPn) {
         if (!cand) continue;
         const candNorm = jidNormalizedUser(String(cand));
@@ -1130,13 +1117,8 @@ export class BaileysService {
           this.socket.onWhatsApp(clean),
           new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
         ]);
-        if (results && results[0] && results[0].exists) {
-          if (results[0].jid) {
-            remoteJid = results[0].jid;
-          }
-          if (results[0].lid && results[0].jid) {
-            await this.registrarMapeoLidTelefono(String(results[0].lid), String(results[0].jid));
-          }
+        if (results && results[0] && results[0].exists && results[0].jid) {
+          remoteJid = results[0].jid;
         }
       } catch (e) {
         console.warn('[Baileys] No se pudo verificar el número con onWhatsApp, se intenta envío directo:', e);

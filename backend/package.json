@@ -2,6 +2,7 @@
   "name": "mimate-nails-backend",
   "version": "1.0.0",
   "description": "API y Webhook de WhatsApp para JL Mímate Nails Spa",
+  "type": "module",
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
@@ -27,7 +28,7 @@
     "@types/express": "^4.17.21",
     "@types/node": "^22.13.10",
     "@types/qrcode-terminal": "^0.12.2",
-    "@whiskeysockets/baileys": "^6.7.24",
+    "@whiskeysockets/baileys": "^7.0.1",
     "axios": "^1.8.1",
     "compression": "^1.8.2",
     "cors": "^2.8.5",
