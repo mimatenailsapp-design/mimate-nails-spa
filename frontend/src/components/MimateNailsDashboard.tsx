@@ -1383,23 +1383,75 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
     }
   };
 
-  // 2. Cargar Reservas del Spa (solo con sesión autenticada del equipo)
-  const cargarReservas = async (overrideId?: string | unknown, silencioso = false) => {
+  // Ventana dinámica por mes activo (±7 días de margen para vistas semanales que cruzan cambio de mes)
+  const mesClaveActivo = useMemo(() => {
+    const extraerMes = (valor?: string) => {
+      if (valor && /^\d{4}-\d{2}/.test(valor)) return valor.slice(0, 7);
+      return hoyStr.slice(0, 7);
+    };
+    if (modalAgendarAbierto && agendarFecha) return extraerMes(agendarFecha);
+    if (modalBloquearAbierto && bloquearFecha) return extraerMes(bloquearFecha);
+    if (esAdmin && tabAdmin === 'metricas' && modoMetricas === 'mes') return extraerMes(mesSeleccionado);
+    return extraerMes(fechaSeleccionada);
+  }, [
+    modalAgendarAbierto,
+    agendarFecha,
+    modalBloquearAbierto,
+    bloquearFecha,
+    esAdmin,
+    tabAdmin,
+    modoMetricas,
+    mesSeleccionado,
+    fechaSeleccionada,
+    hoyStr,
+  ]);
+
+  const calcularVentanaMesIso = (mesYm: string): { desde: string; hasta: string } => {
+    const [anioStr, mesStr] = mesYm.split('-');
+    const anio = Number(anioStr) || new Date().getFullYear();
+    const mes = Number(mesStr) || new Date().getMonth() + 1;
+    // Hora Colombia (UTC-5): inicio 00:00:00-05:00 = 05:00:00Z; fin 23:59:59-05:00 = +1 día 04:59:59Z
+    const desde = new Date(Date.UTC(anio, mes - 1, 1 - 7, 5, 0, 0)).toISOString();
+    const hasta = new Date(Date.UTC(anio, mes, 7 + 1, 4, 59, 59)).toISOString();
+    return { desde, hasta };
+  };
+
+  const mesClaveActivoRef = useRef<string>(mesClaveActivo);
+  mesClaveActivoRef.current = mesClaveActivo;
+  const realtimeConectadoRef = useRef<boolean>(realtimeConectado);
+  realtimeConectadoRef.current = realtimeConectado;
+  const ultimoFetchReservasRef = useRef<number>(0);
+  const seqFetchReservasRef = useRef<number>(0);
+
+  // 2. Cargar Reservas del Spa (solo ventana del mes activo con ±7 días y sesión autenticada del equipo)
+  const cargarReservas = async (
+    overrideId?: string | unknown,
+    silencioso = false,
+    overrideMes?: string
+  ) => {
     const authHeaders = obtenerHeadersStaff();
     if (!authHeaders['X-Spa-Auth']) {
       if (!silencioso) setCargando(false);
       return;
     }
+    const reqSeq = ++seqFetchReservasRef.current;
     if (!silencioso) setCargando(true);
     try {
       const spaId =
         typeof overrideId === 'string' && overrideId
           ? overrideId
           : idComplejoDetectado || complejoId || '3bd1708c-21de-42a8-a529-d7c91fd41ed2';
-      const res = await fetch(`/api/reservas?complejo_id=${spaId}`, {
+      const mesObjetivo = overrideMes || mesClaveActivoRef.current;
+      const { desde, hasta } = calcularVentanaMesIso(mesObjetivo);
+      const params = new URLSearchParams({
+        complejo_id: spaId,
+        desde,
+        hasta,
+      });
+      const res = await fetch(`/api/reservas?${params.toString()}`, {
         headers: authHeaders,
       });
-      if (res.ok) {
+      if (res.ok && reqSeq === seqFetchReservasRef.current) {
         const data = await res.json();
         const dataOrdenada = Array.isArray(data)
           ? data
@@ -1407,11 +1459,12 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
               .sort((a: Reserva, b: Reserva) => new Date(a.fecha_inicio).getTime() - new Date(b.fecha_inicio).getTime())
           : [];
         setReservas(dataOrdenada);
+        ultimoFetchReservasRef.current = Date.now();
       }
     } catch (e) {
       console.error('Error cargando reservas:', e);
     } finally {
-      if (!silencioso) setCargando(false);
+      if (!silencioso && reqSeq === seqFetchReservasRef.current) setCargando(false);
     }
   };
 
@@ -1423,9 +1476,9 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
 
   useEffect(() => {
     if (perfilActual?.id) {
-      cargarReservas();
+      cargarReservas(undefined, false, mesClaveActivo);
     }
-  }, [perfilActual?.id]);
+  }, [perfilActual?.id, mesClaveActivo]);
 
   // Suscripción Realtime a cambios en reservas (Broadcast + Postgres + Polling inteligente)
   useEffect(() => {
@@ -1472,10 +1525,14 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
         }
       });
 
-    // Polling inteligente de respaldo cada 5 segundos (silencioso, sin parpadeos ni spinners)
+    // Polling inteligente de respaldo: pausa en segundo plano, 45s si Realtime está activo o 15s si se desconecta
     const pollTimer = setInterval(() => {
-      cargarReservas(undefined, true);
-    }, 5000);
+      if (document.visibilityState !== 'visible') return;
+      const intervaloMs = realtimeConectadoRef.current ? 45000 : 15000;
+      if (Date.now() - ultimoFetchReservasRef.current >= intervaloMs) {
+        cargarReservas(undefined, true);
+      }
+    }, 15000);
 
     // Actualización automática instantánea al cambiar o enfocar la pestaña
     const onVisibilityChange = () => {

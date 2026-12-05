@@ -1183,7 +1183,7 @@ function validarYCalcularPersistenciaTraslape(params: {
   };
 }
 
-// Lista de Reservas para el Calendario (solo personal autorizado, ventana acotada y límite de filas)
+// Lista de Reservas para el Calendario (solo personal autorizado, ventana acotada y límite nativo de Supabase)
 app.get('/api/reservas', requireStaffAuth, async (req: Request, res: Response) => {
   const { desde, hasta, complejo_id } = req.query;
 
@@ -1200,16 +1200,16 @@ app.get('/api/reservas', requireStaffAuth, async (req: Request, res: Response) =
   }
   if (desde || hasta) {
     if (desde) query = query.gte('fecha_inicio', String(desde));
-    if (hasta) query = query.lte('fecha_fin', String(hasta));
+    if (hasta) query = query.lte('fecha_inicio', String(hasta));
   } else {
-    // Ventana por defecto: 60 días atrás hasta 120 días adelante para evitar volcados históricos masivos
+    // Ventana por defecto: 30 días atrás hasta 90 días adelante para evitar volcados históricos masivos
     const ahoraMs = Date.now();
-    const desdeDef = new Date(ahoraMs - 60 * 24 * 60 * 60 * 1000).toISOString();
-    const hastaDef = new Date(ahoraMs + 120 * 24 * 60 * 60 * 1000).toISOString();
+    const desdeDef = new Date(ahoraMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const hastaDef = new Date(ahoraMs + 90 * 24 * 60 * 60 * 1000).toISOString();
     query = query.gte('fecha_inicio', desdeDef).lte('fecha_inicio', hastaDef);
   }
 
-  query = query.order('fecha_inicio', { ascending: true }).limit(600);
+  query = query.order('fecha_inicio', { ascending: true }).limit(1000);
 
   const { data, error } = await query;
   if (error) return res.status(500).json({ error: error.message });
