@@ -125,13 +125,13 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
   "confianza": "ALTA" | "MEDIA" | "BAJA"
 };`;
 
-      // 1 modelo principal estable + 1 respaldo estable de alta precisión en visión (máx. 2 intentos, 28 s total)
-      const modeloConfigurado = process.env.GEMINI_MODEL?.trim();
+      // Modelos de cuota gratuita alta (500 RPD / 15 RPM cada uno -> 1.000 comprobantes/día gratis)
+      const modeloConfigurado = process.env.GEMINI_RECEIPT_MODEL?.trim();
       const modelosDisponibles = Array.from(
         new Set(
           modeloConfigurado
-            ? [modeloConfigurado, 'gemini-flash-latest']
-            : ['gemini-flash-latest', 'gemini-3.5-flash']
+            ? [modeloConfigurado, 'gemini-3.5-flash-lite']
+            : ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
         )
       ).slice(0, 2);
 
