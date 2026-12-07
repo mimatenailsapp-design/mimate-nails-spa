@@ -125,15 +125,15 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
   "confianza": "ALTA" | "MEDIA" | "BAJA"
 };`;
 
-      // Modelos de cuota gratuita alta (500 RPD / 15 RPM cada uno -> 1.000 comprobantes/día gratis)
+      // 2 modelos Lite de cuota gratuita alta (500 RPD c/u) + 1 respaldo de emergencia de otra familia ante picos 503
       const modeloConfigurado = process.env.GEMINI_RECEIPT_MODEL?.trim();
       const modelosDisponibles = Array.from(
         new Set(
           modeloConfigurado
-            ? [modeloConfigurado, 'gemini-3.5-flash-lite']
-            : ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+            ? [modeloConfigurado, 'gemini-3.5-flash-lite', 'gemini-3.8-flash']
+            : ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.8-flash']
         )
-      ).slice(0, 2);
+      ).slice(0, 3);
 
       const BUDGET_TOTAL_MS = 28000;
       const inicioMs = Date.now();
@@ -142,13 +142,14 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
       let rawTextValidado = '';
       let modeloExitoso = '';
 
-      for (const modelo of modelosDisponibles) {
+      for (let idx = 0; idx < modelosDisponibles.length; idx++) {
+        const modelo = modelosDisponibles[idx];
         const tiempoRestanteMs = BUDGET_TOTAL_MS - (Date.now() - inicioMs);
         if (tiempoRestanteMs < 2000) {
           console.warn('⚠️ Presupuesto total de 28s agotado al auditar comprobante con Gemini.');
           break;
         }
-        const timeoutIntentoMs = Math.min(15000, tiempoRestanteMs);
+        const timeoutIntentoMs = Math.min(12000, tiempoRestanteMs);
         try {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent?key=${apiKey}`;
           response = await axios.post(
@@ -188,7 +189,12 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
           }
         } catch (e: any) {
           ultimoError = e;
-          console.warn(`Aviso: Intento con ${modelo} no disponible (${e.response?.status || e.message}), probando respaldo...`);
+          const status = e.response?.status;
+          console.warn(`Aviso: Intento con ${modelo} no disponible (${status || e.message}), probando respaldo...`);
+          // Ante pico temporal 503 en servidores de Google, esperar 1.5s antes del siguiente respaldo
+          if (status === 503 && idx < modelosDisponibles.length - 1) {
+            await new Promise((r) => setTimeout(r, 1500));
+          }
         }
       }
 
