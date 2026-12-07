@@ -125,13 +125,13 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
   "confianza": "ALTA" | "MEDIA" | "BAJA"
 };`;
 
-      // 1 modelo principal estable + 1 respaldo estable (máx. 2 intentos y presupuesto total de 20 s)
+      // 1 modelo principal estable + 1 respaldo estable de alta precisión en visión (máx. 2 intentos, 28 s total)
       const modeloConfigurado = process.env.GEMINI_MODEL?.trim();
       const modelosDisponibles = Array.from(
         new Set(
           modeloConfigurado
             ? [modeloConfigurado, 'gemini-flash-latest']
-            : ['gemini-flash-latest', 'gemini-3.5-flash-lite']
+            : ['gemini-flash-latest', 'gemini-3.5-flash']
         )
       ).slice(0, 2);
 
@@ -140,6 +140,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
       let response: any = null;
       let ultimoError: any = null;
       let rawTextValidado = '';
+      let modeloExitoso = '';
 
       for (const modelo of modelosDisponibles) {
         const tiempoRestanteMs = BUDGET_TOTAL_MS - (Date.now() - inicioMs);
@@ -181,6 +182,7 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
             parts[0]?.text;
           if (textPart) {
             rawTextValidado = textPart;
+            modeloExitoso = modelo;
             console.log(`✅ Comprobante auditado con éxito usando modelo: ${modelo}`);
             break;
           }
@@ -263,8 +265,14 @@ RESPONDE EXCLUSIVAMENTE EN FORMATO JSON VÁLIDO CON ESTA ESTRUCTURA EXACTA:
         parsed.confianza !== 'BAJA'
       );
 
+      // Log estructurado de trazabilidad para auditar en Render por qué se aprobó o rechazó cada imagen
+      const esComprobante = parsed.es_comprobante_bancario !== false;
+      console.log(
+        `[IA Comprobante] modelo=${modeloExitoso} es_comprobante=${esComprobante} cuenta=${cuentaOk} fecha=${fechaOk} monto=${montoOk} sospechoso=${Boolean(parsed.es_sospechoso_fraude)} confianza=${parsed.confianza || 'MEDIA'} motivo="${String(parsed.explicacion || '').replace(/\s+/g, ' ').slice(0, 140)}"`
+      );
+
       return {
-        es_comprobante_bancario: parsed.es_comprobante_bancario !== false,
+        es_comprobante_bancario: esComprobante,
         cuenta_coincide: cuentaOk,
         fecha_coincide: fechaOk,
         monto_coincide: montoOk,

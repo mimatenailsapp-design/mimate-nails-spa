@@ -900,14 +900,15 @@ export class BaileysService {
 
     this.addDebugEvent('TEXTO_PROCESANDO', { telefonoNormalizado, texto, jidDestino });
 
-    if (directBuffer && !AIReceptionistService.esDerivacionInmediataAsesor(texto)) {
+    // Solo enviar mensaje de espera "Validando comprobante" si WhatsAppFlow confirma que existe una cita pendiente
+    const onValidandoComprobante = async () => {
+      if (AIReceptionistService.esDerivacionInmediataAsesor(texto)) return;
       const nombreDest = nombrePush ? ` ${nombrePush}` : '';
       const msgEspera =
         `🌸 *¡Hola${nombreDest}!* Recibimos tu comprobante de pago 💕.\n\n` +
         `⏳ Estamos confirmando tu transferencia, por favor espera un momento mientras validamos los datos... 🔍✨`;
-
       await this.enviarConTipeoHumano(jidDestino, msgEspera);
-    }
+    };
 
     const respuestaBot = await WhatsAppFlow.procesarMensaje(
       telefonoNormalizado,
@@ -916,7 +917,8 @@ export class BaileysService {
       complejo,
       undefined,
       mediaType,
-      directBuffer
+      directBuffer,
+      onValidandoComprobante
     );
 
     await this.enviarConTipeoHumano(jidDestino, respuestaBot);

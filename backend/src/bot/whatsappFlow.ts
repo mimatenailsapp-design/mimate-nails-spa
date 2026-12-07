@@ -252,7 +252,8 @@ export class WhatsAppFlow {
     complejoDirecto?: Complejo,
     mediaId?: string,
     mediaType?: string,
-    directImageBuffer?: Buffer
+    directImageBuffer?: Buffer,
+    onValidandoComprobante?: () => Promise<void>
   ): Promise<BotResponse> {
     let session: UserSession | undefined;
     try {
@@ -356,7 +357,16 @@ export class WhatsAppFlow {
       // Solo si envió imagen, si está en espera de pago, o si menciona pago/comprobante explícitamente teniendo una reserva pendiente
       const esConsultaPago = ['comprobante', 'abono', 'pago', 'transferencia', 'transferi', 'nequi', 'daviplata', 'cuenta', 'cuentas', 'soporte', 'pagar'].some(k => input.includes(k));
       if (mediaId || directImageBuffer || session.paso === 'ESPERA_PAGO' || esConsultaPago) {
-        const resComprobante = await this.manejarRecepcionComprobante(telefono, complejo, session, mediaId, mediaType, texto, directImageBuffer);
+        const resComprobante = await this.manejarRecepcionComprobante(
+          telefono,
+          complejo,
+          session,
+          mediaId,
+          mediaType,
+          texto,
+          directImageBuffer,
+          onValidandoComprobante
+        );
         if (resComprobante) {
           return resComprobante;
         }
@@ -1144,7 +1154,8 @@ export class WhatsAppFlow {
     mediaId?: string,
     mediaType?: string,
     texto?: string,
-    directImageBuffer?: Buffer
+    directImageBuffer?: Buffer,
+    onValidandoComprobante?: () => Promise<void>
   ): Promise<BotResponse | null> {
     // 1. Buscar la clienta en SQL con filtro exacto (sin descargar toda la tabla clientes)
     let reservaTarget: any = null;
@@ -1237,8 +1248,10 @@ export class WhatsAppFlow {
     if (!reservaTarget) {
       if (mediaId || directImageBuffer) {
         return {
-          texto: `🌸 ¡Hola! Recibimos tu imagen, pero en este momento no encontramos una cita pendiente de anticipo a tu nombre.\n\n` +
-            `Si deseas consultar servicios o apartar tu cita en *${complejo.nombre}*, escribe *HOLA* o *MENU* 💕💅.`,
+          texto:
+            `🌸 ¡Hola! Recibimos tu imagen 💕.\n\n` +
+            `Si nos envías una referencia de diseño o tienes alguna pregunta, cuéntanos en qué te ayudamos o escribe *ASESOR* para atenderte personalmente.\n\n` +
+            `Si se trata de un comprobante de pago, no encontramos una cita pendiente asociada a este número de WhatsApp (puede que ya esté confirmada o agendada con otro número); escribe *ASESOR* y una encargada la verificará enseguida ✨.`,
         };
       }
       return null;
@@ -1246,6 +1259,11 @@ export class WhatsAppFlow {
 
     // 2. Si envió una imagen (directImageBuffer):
     if (directImageBuffer) {
+      if (onValidandoComprobante) {
+        try {
+          await onValidandoComprobante();
+        } catch {}
+      }
       const anticipoRequerido = reservaTarget.valor_anticipo_requerido || getMontoAnticipoFijo(complejo);
       const mediaDescargado = { buffer: directImageBuffer, mimeType: mediaType || 'image/jpeg' };
 
@@ -1319,24 +1337,13 @@ export class WhatsAppFlow {
         };
       }
 
-      // CASO 2.1: NO ES UN COMPROBANTE BANCARIO (selfie, sticker, uña, forro, meme, etc.)
+      // CASO 2.1: NO ES UN COMPROBANTE BANCARIO (foto de diseño de uñas, referencia, foto borrosa, etc.)
       if (analisis.es_comprobante_bancario === false) {
-        const clienteNombre = reservaTarget.clientes?.nombre || 'reina';
-        const nombreManicurista = obtenerNombreRealManicurista(reservaTarget.canchas, 'tu manicurista');
-        const horaInicio = formatearFechaHora12h(reservaTarget.fecha_inicio);
-        const anticipoFmt = '$' + Number(anticipoRequerido).toLocaleString('es-CO');
-
-        let tiempoRestanteMsg = 'tienes hasta 30 minutos desde tu pre-reserva antes de que el turno se libere automáticamente';
-        if (reservaTarget.expiracion_reserva) {
-          const expMs = new Date(reservaTarget.expiracion_reserva).getTime();
-          const diffMin = Math.round((expMs - Date.now()) / (1000 * 60));
-          if (diffMin > 0) {
-            tiempoRestanteMsg = `te quedan aproximadamente *${diffMin} minutos* para asegurar tu cupo`;
-          }
-        }
-
         return {
-          texto: `⚠️ *Comprobante no válido* 📄❌\n\nNo detectamos que la imagen enviada corresponda a un comprobante de transferencia bancaria válido.`,
+          texto:
+            `💅 *¡Recibimos tu imagen!* 💕\n\n` +
+            `Si es una foto de referencia del diseño que deseas, ¡qué linda! La tendremos en cuenta para tu cita.\n\n` +
+            `Si intentabas enviarnos el comprobante de tu anticipo, no logramos leer los datos bancarios en esta imagen. Por favor envía la captura completa y nítida de la transferencia, o escribe *ASESOR* para validarlo manualmente ✨.`,
         };
       }
 
