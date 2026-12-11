@@ -197,6 +197,7 @@ export class WhatsAppFlow {
 
         return {
           id: r.id,
+          fechaInicioIso: r.fecha_inicio,
           fechaLegible,
           horaInicio,
           horaFin,
@@ -528,6 +529,21 @@ export class WhatsAppFlow {
 
           if (esCambioOCancelacion) {
             const saludo = nombreClientaSaludo ? ` ${nombreClientaSaludo}` : ' reina';
+            const faltanMsProxima = proxima.fechaInicioIso
+              ? new Date(proxima.fechaInicioIso).getTime() - Date.now()
+              : Infinity;
+            const puedeReagendarWeb = faltanMsProxima >= 6 * 60 * 60 * 1000;
+
+            if (!puedeReagendarWeb) {
+              return {
+                texto:
+                  `🌸 ¡Hola${saludo}! 💕 Veo tu próxima cita registrada:\n\n` +
+                  `${this.formatearResumenCitasActivas([proxima])}\n\n` +
+                  `⏳ *Reagendamiento no disponible desde el portal:* para cambiar tu cita por tu cuenta se requieren al menos *6 horas de anticipación*.\n\n` +
+                  `💬 Si tienes un inconveniente urgente, escribe *ASESOR* y nuestra encargada te atiende personalmente.`,
+              };
+            }
+
             return {
               texto:
                 `🌸 ¡Hola${saludo}! 💕 Veo tu próxima cita registrada:\n\n` +
@@ -1963,6 +1979,17 @@ export class WhatsAppFlow {
 
     // CASO 3: REAGENDAR (CAMBIAR FECHA)
     if (esReagendar) {
+      const reservaReal = hidratarHorarioRealWa(reserva);
+      const faltanMsReserva = new Date(reservaReal.fecha_inicio).getTime() - Date.now();
+      if (!isNaN(faltanMsReserva) && faltanMsReserva < 6 * 60 * 60 * 1000) {
+        return {
+          texto:
+            `⏳ *Reagendamiento no disponible desde el portal*\n\n` +
+            `Para reagendar tu cita (*${fechaCita}* a las *${horaInicio}*) desde la web se requieren al menos *6 horas de anticipación*.\n\n` +
+            `💬 Si tienes un inconveniente urgente, escribe *ASESOR* y nuestra encargada te atenderá personalmente 💕`,
+        };
+      }
+
       const baseUrl = process.env.FRONTEND_URL || 'https://mimate-nails-spa.vercel.app';
       const linkReagendar = this.construirUrlAgendaSpa(baseUrl, {
         reagendarId: reserva.id,

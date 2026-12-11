@@ -15,6 +15,7 @@ export interface ComplejoKnowledge {
 
 export interface CitaActivaResumen {
   id: string;
+  fechaInicioIso?: string;
   fechaLegible: string;
   horaInicio: string;
   horaFin: string;
@@ -611,7 +612,12 @@ ${contextoClienta.citasActivas
       c.estado === 'confirmada' && c.anticipoRequerido > 0
         ? Math.max(0, c.valorTotal - c.anticipoRequerido)
         : c.valorTotal;
-    return `  ${idx + 1}. ${c.fechaLegible} de ${c.horaInicio} a ${c.horaFin} | Servicio: ${c.servicio} | Especialista: ${c.especialista} | Estado: ${estadoTxt} | Total: $${c.valorTotal.toLocaleString('es-CO')} COP | Saldo aprox en spa: $${saldoSpa.toLocaleString('es-CO')} COP | Link directo reagendar: ${baseUrl}/?reagendar=${c.id}&tel=${contextoClienta.telefonoLimpio}`;
+    const faltanMs = c.fechaInicioIso ? new Date(c.fechaInicioIso).getTime() - Date.now() : Infinity;
+    const puedeReagendarWeb = faltanMs >= 6 * 60 * 60 * 1000;
+    const infoReagendar = puedeReagendarWeb
+      ? `Link directo reagendar: ${baseUrl}/?reagendar=${c.id}&tel=${contextoClienta.telefonoLimpio}`
+      : `Reagendamiento web BLOQUEADO (faltan menos de 6 horas para la cita; NO le envíes link de reagendamiento, indícale que desde el portal se requieren mínimo 6 horas de anticipación y que escriba *ASESOR* si necesita ayuda urgente)`;
+    return `  ${idx + 1}. ${c.fechaLegible} de ${c.horaInicio} a ${c.horaFin} | Servicio: ${c.servicio} | Especialista: ${c.especialista} | Estado: ${estadoTxt} | Total: $${c.valorTotal.toLocaleString('es-CO')} COP | Saldo aprox en spa: $${saldoSpa.toLocaleString('es-CO')} COP | ${infoReagendar}`;
   })
   .join('\n')}
 - INSTRUCCIÓN CLAVE DE CONTEXTO: Esta clienta YA tiene cita agendada. NO le des la bienvenida genérica ni le envíes el link general de agendar a menos que ella pida explícitamente agendar otra cita adicional. Responde directamente usando los datos reales de su cita (fecha, hora, especialista, servicio, saldo, o enlace de reagendamiento si desea cambiarla). Si pide ajuste manual (como agregar un diseño complejo o cambiar de especialista sin reagendar) o reporta cualquier inconsistencia, queja, problema o reclamo, inicia tu respuesta EXACTAMENTE con [DERIVAR_ASESOR] y dile con empatía que de inmediato pasas su caso a nuestra encargada por este mismo chat (NO le pidas que escriba *ASESOR*).\n`

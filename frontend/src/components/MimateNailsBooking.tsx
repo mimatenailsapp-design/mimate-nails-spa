@@ -751,8 +751,10 @@ export const MimateNailsBooking: React.FC<Props> = ({ onIrAlAdmin }) => {
 
   // Parámetro de reagendamiento desde recordatorio WhatsApp (?reagendar=<id>)
   const [reagendarId, setReagendarId] = useState<string | null>(null);
+  const [reagendarBloqueadoMsg, setReagendarBloqueadoMsg] = useState<string | null>(null);
   const [citaPreviaInfo, setCitaPreviaInfo] = useState<{
     id?: string;
+    fechaInicioIso?: string;
     fecha?: string;
     hora?: string;
     servicio?: string;
@@ -902,11 +904,28 @@ export const MimateNailsBooking: React.FC<Props> = ({ onIrAlAdmin }) => {
                 if (m && m[1]) svcNom = m[1].trim();
               }
 
+              // Validar regla mínima de 6 horas de anticipación para reagendar desde el portal de clientas
+              const MIN_HORAS_REAGENDAR_CLIENTA = 6;
+              const faltanMs = fInicio.getTime() - Date.now();
+              const fueraDePlazo =
+                data.puede_reagendar_clienta === false ||
+                (!isNaN(faltanMs) && faltanMs < MIN_HORAS_REAGENDAR_CLIENTA * 60 * 60 * 1000);
+
+              if (fueraDePlazo) {
+                setReagendarId(null);
+                setCitaPreviaInfo(null);
+                setReagendarBloqueadoMsg(
+                  `No es posible reagendar tu cita del ${fStr} a las ${formatearHora12h(hStr)} desde el portal porque faltan menos de ${MIN_HORAS_REAGENDAR_CLIENTA} horas. Si tienes un inconveniente urgente, por favor escríbenos por WhatsApp para que una encargada te ayude.`
+                );
+                return;
+              }
+
               // Solo tomar el abono real pagado (abono_previo viene validado desde el backend)
               const abono = Number(data.abono_previo ?? 0);
 
               setCitaPreviaInfo({
                 id: rId,
+                fechaInicioIso: data.fecha_inicio,
                 fecha: fStr,
                 hora: hStr,
                 servicio: svcNom,
@@ -1315,6 +1334,29 @@ export const MimateNailsBooking: React.FC<Props> = ({ onIrAlAdmin }) => {
           return;
         }
 
+        // Validar mínimo 6 horas de anticipación también en modo respaldo si es reagendamiento
+        if (reagendarId) {
+          let inicioPrevioFbMs = citaPreviaInfo?.fechaInicioIso
+            ? new Date(citaPreviaInfo.fechaInicioIso).getTime()
+            : NaN;
+          if (isNaN(inicioPrevioFbMs)) {
+            const { data: prevFb } = await supabase
+              .from('reservas')
+              .select('fecha_inicio, fecha_fin, notas')
+              .eq('id', reagendarId)
+              .maybeSingle();
+            if (prevFb) {
+              const prevHyd = hidratarHorarioRealReserva(prevFb);
+              inicioPrevioFbMs = new Date(prevHyd.fecha_inicio).getTime();
+            }
+          }
+          if (!isNaN(inicioPrevioFbMs) && inicioPrevioFbMs - Date.now() < 6 * 60 * 60 * 1000) {
+            alert('Solo es posible reagendar una cita desde el portal con al menos 6 horas de anticipación. Por favor escríbenos por WhatsApp para ayudarte.');
+            setReagendarId(null);
+            return;
+          }
+        }
+
         const inicioDiaFbMs = new Date(`${fecha}T00:00:00-05:00`).getTime() - 6 * 60 * 60 * 1000;
         const finDiaFbMs = new Date(`${fecha}T23:59:59-05:00`).getTime() + 6 * 60 * 60 * 1000;
         const winStart = new Date(Math.min(slotStartMs - 12 * 60 * 60 * 1000, inicioDiaFbMs)).toISOString();
@@ -1495,6 +1537,23 @@ export const MimateNailsBooking: React.FC<Props> = ({ onIrAlAdmin }) => {
 
       {/* CONTENEDOR PRINCIPAL */}
       <main className="max-w-3xl mx-auto px-4 pb-20 -mt-6 relative z-20 space-y-8">
+        {/* AVISO SI EL REAGENDAMIENTO ESTÁ FUERA DEL PLAZO MÍNIMO DE 6 HORAS */}
+        {reagendarBloqueadoMsg && (
+          <div className="bg-amber-50 border border-amber-300 text-amber-950 p-4 sm:p-5 rounded-2xl shadow-sm flex items-start gap-3.5">
+            <div className="w-10 h-10 rounded-xl bg-amber-100 border border-amber-300 flex items-center justify-center shrink-0 text-xl">
+              ⏳
+            </div>
+            <div className="space-y-1">
+              <p className="font-extrabold text-sm sm:text-base text-amber-900">
+                Reagendamiento no disponible (mínimo 6 horas antes)
+              </p>
+              <p className="text-xs sm:text-sm text-amber-900/90 leading-relaxed">
+                {reagendarBloqueadoMsg}
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* BANNER INFORMATIVO SI VIENE DESDE WHATSAPP PARA REAGENDAR */}
         {reagendarId && (
           <div className="bg-gradient-to-r from-[#8C243B] via-[#A82B47] to-[#C74B66] text-white p-4 sm:p-5 rounded-2xl shadow-md border border-[#F2C4D2] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">

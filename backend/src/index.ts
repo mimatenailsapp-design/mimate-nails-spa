@@ -1570,6 +1570,11 @@ app.get('/api/reservas/:id', async (req: Request, res: Response) => {
 
     const telCrudo = reserva.clientes?.telefono_wa;
     const lidDetectado = extraerDigitosLid(telCrudo);
+    const MIN_HORAS_REAGENDAR_CLIENTA = 6;
+    const inicioReservaMs = new Date(reserva.fecha_inicio).getTime();
+    const puedeReagendarClienta =
+      !isNaN(inicioReservaMs) &&
+      inicioReservaMs - Date.now() >= MIN_HORAS_REAGENDAR_CLIENTA * 60 * 60 * 1000;
 
     res.json({
       id: reserva.id,
@@ -1581,6 +1586,8 @@ app.get('/api/reservas/:id', async (req: Request, res: Response) => {
       valor_anticipo_requerido: reserva.valor_anticipo_requerido,
       servicio_nombre: servicioNombre,
       abono_previo: abonoPrevio,
+      puede_reagendar_clienta: puedeReagendarClienta,
+      min_horas_reagendar: MIN_HORAS_REAGENDAR_CLIENTA,
       whatsapp_lid: lidDetectado || undefined,
       canchas: reserva.canchas ? { id: reserva.canchas.id, nombre: obtenerNombreRealManicurista(reserva.canchas) } : null,
       clientes: reserva.clientes
@@ -2618,7 +2625,21 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
           .maybeSingle();
 
         if (prev) {
-          reservaPrevia = prev;
+          const prevHidratada = hidratarHorarioRealReserva(prev);
+          // Restricción estricta para clientas (portal público): solo pueden reagendar con mínimo 6 horas de anticipación.
+          // Administradoras y especialistas (origenReal === 'panel') pueden reagendar sin restricción de tiempo.
+          if (origenReal !== 'panel') {
+            const MIN_HORAS_REAGENDAR_CLIENTA = 6;
+            const prevStartMs = new Date(prevHidratada.fecha_inicio).getTime();
+            if (!isNaN(prevStartMs) && prevStartMs - Date.now() < MIN_HORAS_REAGENDAR_CLIENTA * 60 * 60 * 1000) {
+              return res.status(400).json({
+                error: `Solo es posible reagendar una cita desde el portal con al menos ${MIN_HORAS_REAGENDAR_CLIENTA} horas de anticipación. Como tu cita inicia pronto, por favor escríbenos por WhatsApp para que una encargada te ayude.`,
+                codigo: 'REAGENDAR_FUERA_DE_PLAZO',
+              });
+            }
+          }
+
+          reservaPrevia = prevHidratada;
           const matchSvc = (prev.notas || '').match(/Servicio:\s*([^|[\n]+)/i);
           if (matchSvc && matchSvc[1]) servicioPrevioNombre = matchSvc[1].trim();
 
