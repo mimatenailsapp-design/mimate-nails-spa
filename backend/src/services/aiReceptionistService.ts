@@ -41,6 +41,57 @@ export interface ReceptionistResponse {
 }
 
 export class AIReceptionistService {
+  // Memoria conversacional corta en RAM (últimos 8 turnos / 30 min, 0 egress a Supabase)
+  private static historialPorChat = new Map<string, Array<{ rol: 'clienta' | 'bot'; texto: string; ts: number }>>();
+  private static readonly MAX_CHATS_HISTORIAL = 500;
+  private static readonly MAX_TURNOS_HISTORIAL = 8;
+  private static readonly TTL_HISTORIAL_MS = 30 * 60 * 1000;
+
+  private static claveChat(telefono?: string): string {
+    let d = String(telefono || '').replace(/\D/g, '');
+    if (d.length === 10 && d.startsWith('3')) d = `57${d}`;
+    return d;
+  }
+
+  static registrarTurno(telefono: string | undefined, rol: 'clienta' | 'bot', texto: string): void {
+    const clave = this.claveChat(telefono);
+    const limpio = String(texto || '').replace(/\s+/g, ' ').trim();
+    if (!clave || !limpio) return;
+
+    const ahora = Date.now();
+    const existentes = (this.historialPorChat.get(clave) || []).filter(
+      (t) => ahora - t.ts <= this.TTL_HISTORIAL_MS
+    );
+    existentes.push({ rol, texto: limpio.slice(0, 260), ts: ahora });
+    if (existentes.length > this.MAX_TURNOS_HISTORIAL) {
+      existentes.splice(0, existentes.length - this.MAX_TURNOS_HISTORIAL);
+    }
+
+    if (!this.historialPorChat.has(clave) && this.historialPorChat.size >= this.MAX_CHATS_HISTORIAL) {
+      const oldestKey = this.historialPorChat.keys().next().value;
+      if (oldestKey) this.historialPorChat.delete(oldestKey);
+    }
+    this.historialPorChat.set(clave, existentes);
+  }
+
+  static limpiarHistorial(telefono?: string): void {
+    const clave = this.claveChat(telefono);
+    if (clave) this.historialPorChat.delete(clave);
+  }
+
+  private static obtenerHistorialReciente(telefono?: string): Array<{ rol: 'clienta' | 'bot'; texto: string }> {
+    const clave = this.claveChat(telefono);
+    if (!clave) return [];
+    const ahora = Date.now();
+    const vigentes = (this.historialPorChat.get(clave) || []).filter(
+      (t) => ahora - t.ts <= this.TTL_HISTORIAL_MS
+    );
+    if (vigentes.length === 0) {
+      this.historialPorChat.delete(clave);
+      return [];
+    }
+    return vigentes.map(({ rol, texto }) => ({ rol, texto }));
+  }
   private static normalizarTextoComparacion(texto: string): string {
     return String(texto || '')
       .toLowerCase()
@@ -412,9 +463,11 @@ export class AIReceptionistService {
     complejo: Complejo,
     forzarRespuestaNatural: boolean = false,
     yaTieneLink: boolean = false,
-    contextoClienta?: ContextoClientaCitas
+    contextoClienta?: ContextoClientaCitas,
+    telefono?: string
   ): Promise<ReceptionistResponse> {
     const t = texto.toLowerCase().trim();
+    const telClave = telefono || contextoClienta?.telefonoLimpio;
 
     // 1. DERIVACIÓN A ASESOR / ENCARGADO HUMANO (incluye quejas, problemas, reclamos o inconsistencias)
     const esQueja = this.esQuejaOInconsistencia(texto);
@@ -430,14 +483,25 @@ export class AIReceptionistService {
       return { esPreguntaOAtencion: false };
     }
 
+    const historialReciente = this.obtenerHistorialReciente(telClave);
+
     // Si hay Gemini API Key configurada, usar IA conversacional
     const apiKey = process.env.GEMINI_API_KEY;
     if (apiKey) {
       try {
-        const respuestaIA = await this.consultarGemini(texto, complejo, apiKey, yaTieneLink, contextoClienta);
+        const respuestaIA = await this.consultarGemini(
+          texto,
+          complejo,
+          apiKey,
+          yaTieneLink,
+          contextoClienta,
+          historialReciente
+        );
         if (respuestaIA) {
           const derivoGemini = /\[DERIVAR_ASESOR\]/i.test(respuestaIA);
           const textoLimpio = respuestaIA.replace(/\[DERIVAR_ASESOR\]/gi, '').trim();
+          this.registrarTurno(telClave, 'clienta', texto);
+          this.registrarTurno(telClave, 'bot', textoLimpio);
           return {
             esPreguntaOAtencion: true,
             esSolicitudHumano: derivoGemini,
@@ -452,6 +516,8 @@ export class AIReceptionistService {
 
     // Motor NLU local enriquecido para responder con precisión cualquier pregunta en español
     const respuestaReglas = this.generarRespuestaPorReglas(texto, complejo, yaTieneLink, contextoClienta);
+    this.registrarTurno(telClave, 'clienta', texto);
+    this.registrarTurno(telClave, 'bot', respuestaReglas);
     return {
       esPreguntaOAtencion: true,
       respuestaTexto: respuestaReglas,
@@ -512,7 +578,8 @@ export class AIReceptionistService {
     complejo: Complejo,
     apiKey: string,
     yaTieneLink: boolean = false,
-    contextoClienta?: ContextoClientaCitas
+    contextoClienta?: ContextoClientaCitas,
+    historialReciente: Array<{ rol: 'clienta' | 'bot'; texto: string }> = []
   ): Promise<string | null> {
     const apertura = formatearHora12h(complejo.hora_apertura, '9:30 am');
     const cierre = formatearHora12h(complejo.hora_cierre, '5:30 pm');
@@ -623,15 +690,26 @@ ${contextoClienta.citasActivas
 - INSTRUCCIÓN CLAVE DE CONTEXTO: Esta clienta YA tiene cita agendada. NO le des la bienvenida genérica ni le envíes el link general de agendar a menos que ella pida explícitamente agendar otra cita adicional. Responde directamente usando los datos reales de su cita (fecha, hora, especialista, servicio, saldo, o enlace de reagendamiento si desea cambiarla). Si pide ajuste manual (como agregar un diseño complejo o cambiar de especialista sin reagendar) o reporta cualquier inconsistencia, queja, problema o reclamo, inicia tu respuesta EXACTAMENTE con [DERIVAR_ASESOR] y dile con empatía que de inmediato pasas su caso a nuestra encargada por este mismo chat (NO le pidas que escriba *ASESOR*).\n`
     : ''
 }
-MENSAJE DEL CLIENTE:
+${
+  historialReciente.length > 0
+    ? `\nHISTORIAL RECIENTE DE ESTA CONVERSACIÓN (OBLIGATORIO MANTENER CONTINUIDAD — NO REPITAS OPCIONES QUE YA DESCARTÓ NI VUELVAS A SALUDAR):
+${historialReciente.map((h) => `- ${h.rol === 'clienta' ? 'Clienta' : 'Tú (Bot)'}: "${h.texto}"`).join('\n')}
+- REGLA DE CONTEXTO: Interpreta el mensaje actual de la clienta como continuación directa de este historial (ej. si antes dijo "Semipermanente" y ahora dice "Manos", respóndele ÚNICAMENTE por Semipermanente en manos sin listar otros servicios de manos).\n`
+    : ''
+}
+MENSAJE ACTUAL DEL CLIENTE:
 "${pregunta}"
 
 REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
 1. SERVICIOS NO INCLUIDOS: No prestamos servicios ajenos a uñas (NO hacemos pestañas, cejas, depilación, masajes corporales, peluquería, tintes, peinados ni cortes de cabello). Si preguntan por cualquiera de estos u otros servicios ajenos, aclárales con amor que no los ofrecemos porque somos un spa especializado 100% exclusivo en el cuidado y embellecimiento de uñas.
 2. LO QUE NO SEPAS O NO ESTÉ AQUÍ, NO LO INVENTES: Si el cliente pregunta por promociones no oficiales (como 2x1 o descuentos especiales), venta de esmaltes al por mayor, cursos, convenios o cualquier tema del que no tengas certeza en esta ficha técnica, NUNCA inventes precios, condiciones ni respuestas al azar. Di amablemente que no dispones de esa información y sugiérele escribir la palabra *ASESOR* para que nuestra encargada le responda personalmente al WhatsApp ${complejo.telefono_whatsapp || ''}.
 3. PREGUNTAS FUERA DE CONTEXTO: Si preguntan sobre temas totalmente ajenos al negocio (política, cultura general, etc.), responde amablemente que eres la recepcionista virtual de JL Mímate Nails Spa y que estás para asesorarle en servicios de uñas y citas.
-4. NO CONFIRMAR CITAS EN EL CHAT: No inventes que ya le apartaste o modificaste la cita en el chat. Recuerda que las citas se reservan o reagendan mediante el enlace oficial.${yaTieneLink || (contextoClienta && contextoClienta.citasActivas.length > 0) ? ' NO repitas el link general de bienvenida ni insistas con entrar a la web a menos que ella lo pida expresamente.' : ` Guía siempre a la clienta a revisar disponibilidad real y reservar en: ${baseUrl}`}
-5. FORMATO, DURACIONES Y HORAS (OBLIGATORIO 12H): Si preguntan precio o duración, indícalo exactamente expresando siempre la duración en minutos (ej: 60 min, 90 min, 120 min). Escribe SIEMPRE todas las horas en formato 12 horas con "am" y "pm" (ej: 9:30 am, 3:30 pm, 7:30 pm); NUNCA uses formato 24 horas ni horario militar (prohibido escribir 13:00, 15:00, 17:30, 19:30 o 09:30 sin am/pm). Responde en máximo 3 a 4 oraciones cortas con tono cálido ("¡Hola reina!", "¡Claro que sí hermosa!") y emojis sutiles (💅🌸✨).
+4. NO CONFIRMAR CITAS EN EL CHAT: No inventes que ya le apartaste o modificaste la cita en el chat, y PROHIBIDO preguntar "¿qué servicio deseas realizarte?" o "¿te gustaría agendar?" como si pudieras agendarle por aquí. Recuerda que las citas se reservan directamente en nuestra agenda web.${yaTieneLink || (contextoClienta && contextoClienta.citasActivas.length > 0) ? ` Ya le enviaste el enlace antes: NO repitas el mensaje largo de bienvenida; solo recuérdale en 1 frase que puede elegir su servicio y especialista tocando el enlace de arriba (y compártelo de nuevo únicamente si expresa que solo quiere agendar o pide el link: ${baseUrl}).` : ` Guía siempre a la clienta a revisar disponibilidad real y reservar en: ${baseUrl}`}
+5. FORMATO, DURACIONES, HORAS Y CONTINUIDAD (OBLIGATORIO):
+   - ${yaTieneLink ? 'CONVERSACIÓN YA INICIADA (PROHIBIDO VOLVER A SALUDAR): Ya saludaste a la clienta antes. PROHIBIDO iniciar con "Hola", "¡Hola!", "Buenos días", "Buenas tardes" ni repetir frases de relleno como "instalaciones climatizadas" o "protocolos de bioseguridad". Ve directo a responder con tono cálido (ej: "¡Claro que sí hermosa!", "Con mucho gusto reina", "Perfecto", "Sí, ...").' : 'Usa un tono cálido y cercano con emojis sutiles (💅🌸✨).'}
+   - Si preguntan precio o duración, indícalo exactamente expresando siempre la duración en minutos (ej: 60 min, 90 min, 120 min).
+   - Escribe SIEMPRE todas las horas en formato 12 horas con "am" y "pm" (ej: 9:30 am, 3:30 pm); NUNCA uses formato 24 horas.
+   - Usa formato de WhatsApp (*negrita* con un solo asterisco, nunca **doble asterisco** ni viñetas "*   ") y responde en máximo 2 a 3 oraciones cortas.
 6. QUEJAS, RECLAMOS, PROBLEMAS O INCONSISTENCIAS (DERIVACIÓN INMEDIATA): Si detectas que la clienta expresa cualquier queja, reclamo, inconformidad, problema con un servicio/garantía o inconsistencia con su cita, horario, especialista o pago/abono, inicia tu respuesta EXACTAMENTE con la etiqueta [DERIVAR_ASESOR] al comienzo del texto y responde con empatía explicando que ya mismo pasamos su caso a nuestra encargada para darle solución oportuna (PROHIBIDO pedirle que escriba *ASESOR*).`;
 
     // Modelos de cuota gratuita alta (500 RPD / 15 RPM cada uno), separados del principal de comprobantes
@@ -669,7 +747,23 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
         const respuesta =
           parts.find((p: any) => !p?.thought && typeof p?.text === 'string')?.text ||
           parts[0]?.text;
-        if (respuesta) return normalizarHorasTextoA12h(respuesta.trim());
+        if (respuesta) {
+          let textoLimpio = normalizarHorasTextoA12h(respuesta.trim())
+            .replace(/\*\*([^*\n]+)\*\*/g, '*$1*')
+            .replace(/^\*\s{2,}/gm, '• ');
+
+          // Salvaguarda anti-saludo repetido cuando la conversación ya está en curso
+          if (yaTieneLink) {
+            const sinSaludo = textoLimpio.replace(
+              /^(?:\[DERIVAR_ASESOR\]\s*)?(?:¡\s*)?(?:hola|buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches)(?:[\s,]+(?:hermosa|reina|linda|bella|amiga|querida))?[!.,:\s🌸✨💅💕]*/i,
+              (match) => (match.toUpperCase().includes('[DERIVAR_ASESOR]') ? '[DERIVAR_ASESOR] ' : '')
+            ).trim();
+            if (sinSaludo.length >= 15) {
+              textoLimpio = sinSaludo.replace(/^(\[DERIVAR_ASESOR\]\s*)?([a-záéíóúñ])/, (_, tag, ch) => `${tag || ''}${ch.toUpperCase()}`);
+            }
+          }
+          return textoLimpio;
+        }
       } catch (e: any) {
         // Fallback al siguiente modelo
       }

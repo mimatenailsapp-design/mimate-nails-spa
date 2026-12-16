@@ -293,6 +293,7 @@ export class WhatsAppFlow {
       // Manejo de reinicio explícito para pruebas o limpiar conversaciones previas
       if (input === 'reiniciar' || input === 'reset' || input === 'limpiar' || input === 'borrar') {
         sesiones.delete(telefono);
+        AIReceptionistService.limpiarHistorial(telefono);
         session = { paso: 'INICIO', complejoId: complejo.id, ultimoMensaje: ahora, linkEnviado: true };
         sesiones.set(telefono, session);
         const esSpa = complejo.slug === 'mimate-nails' || complejo.tipo_negocio === 'belleza_unas';
@@ -618,7 +619,8 @@ export class WhatsAppFlow {
             complejo,
             true,
             true,
-            contextoClienta
+            contextoClienta,
+            telefono
           );
           if (consultaContextual.esPreguntaOAtencion && consultaContextual.respuestaTexto) {
             return {
@@ -702,7 +704,8 @@ export class WhatsAppFlow {
             complejo,
             true,
             Boolean(session.linkEnviado),
-            contextoClienta
+            contextoClienta,
+            telefono
           );
           if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
             session.linkEnviado = true;
@@ -763,7 +766,14 @@ export class WhatsAppFlow {
 
       // Detección inteligente de consultas libres (FAQ) y derivación a asesor humano
       if (!mediaId && (AIReceptionistService.esSolicitudHumano(input) || AIReceptionistService.esPreguntaFrecuente(input))) {
-        const consulta = await AIReceptionistService.responderConsulta(texto, complejo);
+        const consulta = await AIReceptionistService.responderConsulta(
+          texto,
+          complejo,
+          false,
+          Boolean(session.linkEnviado),
+          undefined,
+          telefono
+        );
         if (consulta.esPreguntaOAtencion && consulta.respuestaTexto) {
           return {
             texto: consulta.respuestaTexto,
@@ -844,6 +854,11 @@ export class WhatsAppFlow {
       : `💅 Sin cobros anticipados (pagas en el spa).`;
 
     const saludoNombre = nombrePush ? ` ${nombrePush}` : '';
+    AIReceptionistService.registrarTurno(
+      telefono,
+      'bot',
+      'Se envió el saludo inicial con el enlace oficial de la agenda web.'
+    );
     const textoSpa =
       `🌸✨ *¡HOLA${saludoNombre ? saludoNombre.toUpperCase() : ' REINA'}! BIENVENIDA A JL MÍMATE NAILS* ✨🌸\n\n` +
       `Nos alegra mucho saludarte. Para agendar tu cita, ver nuestros servicios y elegir tu manicurista preferida, abre nuestra agenda en el siguiente enlace:\n\n` +
@@ -887,6 +902,11 @@ export class WhatsAppFlow {
     const urlAgenda = this.construirUrlAgendaSpa(baseUrl, { telefono, nombre: nombrePush });
 
     const saludoNombre = nombrePush ? ` ${nombrePush}` : '';
+    AIReceptionistService.registrarTurno(
+      telefono,
+      'bot',
+      'Se envió el saludo inicial con el enlace oficial de la agenda web.'
+    );
     const textoReenvio =
       `🌸 ¡Claro que sí${saludoNombre ? saludoNombre : ', reina'}! Aquí tienes nuevamente el enlace directo para agendar tu cita y elegir tu manicurista preferida:\n\n` +
       `📅 *ABRIR AGENDA:*\n👉 ${urlAgenda}\n\n` +
