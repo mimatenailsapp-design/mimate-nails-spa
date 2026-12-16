@@ -543,7 +543,7 @@ export class AIReceptionistService {
     return {
       nombre: complejo.nombre,
       parqueadero: 'Disponibilidad de parqueadero cercano y bahías en la zona para mayor comodidad de nuestras clientas.',
-      calzado: 'Instalaciones cómodas y climatizadas para tu mayor relajación.',
+      calzado: 'Instalaciones cómodas para tu mayor relajación.',
       servicios:
         'Tradicional: Pies hombre ($14.000 / desde 1 dic $17.000, 60 min), Manos hombre ($14.000 / desde 1 dic $15.000, 60 min), Manos y pies ($35.000 / desde 1 dic $40.000, 120 min), Pies ($20.000 / desde 1 dic $22.000, 60 min), Manos ($16.000 / desde 1 dic $18.000, 60 min). Rubber: Retoque press ($50.000 / desde 1 dic $55.000, 90 min), Press on ($65.000 / desde 1 dic $70.000, 120 min), Dipping ($55.000, 90 min), Base Rubber ($55.000 / desde 1 dic $60.000, 90 min). Semipermanente: Retiro semi ($6.000 / desde 1 dic $8.000, 15 min), Semi hombre ($25.000, 60 min), Semi Manos y Pies ($75.000 / desde 1 dic $80.000, 150 min), Semi pies ($38.000 / desde 1 dic $43.000, 80 min), Semipermanente ($43.000 / desde 1 dic $48.000, 90 min). Acrílico esculpido y Polygel: Uña ($6.000 / desde 1 dic $7.000, 20 min), Retiro ($10.000, 60 min), Retoque ($65.000 / desde 1 dic $70.000, 120 min), Barrido ($65.000 / desde 1 dic $75.000, 120 min), Acrílico ($90.000 / desde 1 dic $95.000, 120 min), Polygel ($90.000 / desde 1 dic $95.000, 120 min).',
       eventos: 'Atención personalizada para citas individuales o grupos previa reserva.',
@@ -653,7 +653,7 @@ DATOS OFICIALES Y CONTEXTO DEL SPA:
 - Ubicación en Google Maps: https://maps.app.goo.gl/KdSvqi1b2iAe5xgg8
 - Horario de atención: Lunes a Sábado de ${apertura} a ${cierre}. ATENCIÓN DE DOMINGOS: En temporada de Diciembre SÍ se trabaja y se atienden todos los domingos; el resto del año los domingos se descansa.
 - Parqueadero: ${info.parqueadero}
-- Instalaciones: Climatizadas, cómodas, esterilización de herramientas en autoclave y protocolos de bioseguridad.
+- Instalaciones: Cómodas, esterilización de herramientas en autoclave y protocolos de bioseguridad.
 ${catalogoTarifasPrompt}
 - Políticas de anticipo / abono:
   * Valor general configurado de anticipo: ${montoAbono.toLocaleString('es-CO')} COP.
@@ -706,7 +706,7 @@ REGLAS ESTRICTAS DE SEGURIDAD Y CERO ALUCINACIÓN (PROHIBIDO INVENTAR):
 3. PREGUNTAS FUERA DE CONTEXTO: Si preguntan sobre temas totalmente ajenos al negocio (política, cultura general, etc.), responde amablemente que eres la recepcionista virtual de JL Mímate Nails Spa y que estás para asesorarle en servicios de uñas y citas.
 4. NO CONFIRMAR CITAS EN EL CHAT: No inventes que ya le apartaste o modificaste la cita en el chat, y PROHIBIDO preguntar "¿qué servicio deseas realizarte?" o "¿te gustaría agendar?" como si pudieras agendarle por aquí. Recuerda que las citas se reservan directamente en nuestra agenda web.${yaTieneLink || (contextoClienta && contextoClienta.citasActivas.length > 0) ? ` Ya le enviaste el enlace antes: NO repitas el mensaje largo de bienvenida; solo recuérdale en 1 frase que puede elegir su servicio y especialista tocando el enlace de arriba (y compártelo de nuevo únicamente si expresa que solo quiere agendar o pide el link: ${baseUrl}).` : ` Guía siempre a la clienta a revisar disponibilidad real y reservar en: ${baseUrl}`}
 5. FORMATO, DURACIONES, HORAS Y CONTINUIDAD (OBLIGATORIO):
-   - ${yaTieneLink ? 'CONVERSACIÓN YA INICIADA (PROHIBIDO VOLVER A SALUDAR): Ya saludaste a la clienta antes. PROHIBIDO iniciar con "Hola", "¡Hola!", "Buenos días", "Buenas tardes" ni repetir frases de relleno como "instalaciones climatizadas" o "protocolos de bioseguridad". Ve directo a responder con tono cálido (ej: "¡Claro que sí hermosa!", "Con mucho gusto reina", "Perfecto", "Sí, ...").' : 'Usa un tono cálido y cercano con emojis sutiles (💅🌸✨).'}
+   - ${yaTieneLink ? 'CONVERSACIÓN YA INICIADA (PROHIBIDO VOLVER A SALUDAR): Ya saludaste a la clienta antes. PROHIBIDO iniciar con "Hola", "¡Hola!", "Buenos días", "Buenas tardes" ni repetir frases de relleno como "protocolos de bioseguridad". Ve directo a responder con tono cálido (ej: "¡Claro que sí hermosa!", "Con mucho gusto reina", "Perfecto", "Sí, ...").' : 'Usa un tono cálido y cercano con emojis sutiles (💅🌸✨).'}
    - Si preguntan precio o duración, indícalo exactamente expresando siempre la duración en minutos (ej: 60 min, 90 min, 120 min).
    - Escribe SIEMPRE todas las horas en formato 12 horas con "am" y "pm" (ej: 9:30 am, 3:30 pm); NUNCA uses formato 24 horas.
    - Usa formato de WhatsApp (*negrita* con un solo asterisco, nunca **doble asterisco** ni viñetas "*   ") y responde en máximo 2 a 3 oraciones cortas.
