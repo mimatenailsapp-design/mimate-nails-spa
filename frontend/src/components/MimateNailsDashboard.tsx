@@ -439,6 +439,14 @@ function formatearMinutosAHHMM(horaAperturaBase: number, minDesdeApertura: numbe
   return `${hh}:${mm}`;
 }
 
+/** Indica si una fecha YYYY-MM-DD cae en cierre temporal programado (sin servicio del 1 al 11 de enero de 2027). */
+function esFechaCierreTemporalIso(fechaIso: string): boolean {
+  return fechaIso >= '2027-01-01' && fechaIso <= '2027-01-11';
+}
+
+const MENSAJE_CIERRE_TEMPORAL_DASH =
+  '🔒 Sin servicio del 1 al 11 de enero de 2027 (retomamos el 12 de enero)';
+
 /** Indica si una fecha YYYY-MM-DD cae en domingo regular cerrado (diciembre sí abre domingos). */
 function esDomingoCerradoIso(fechaIso: string): boolean {
   return new Date(`${fechaIso}T12:00:00-05:00`).getDay() === 0 && !/^\d{4}-12-/.test(fechaIso);
@@ -2008,6 +2016,11 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
     const slotStartMs = new Date(`${targetFechaIso}T${horaInicioStr}:00-05:00`).getTime();
     const slotEndMs = slotStartMs + duracionMinutos * 60 * 1000;
 
+    // 0. Cierre temporal programado (1 al 11 de enero de 2027)
+    if (esFechaCierreTemporalIso(targetFechaIso)) {
+      return { esValido: false, motivoInvalido: 'Sin servicio (1–11 ene)' };
+    }
+
     // 1. Domingo cerrado (excepto diciembre)
     const esDiciembre = /^\d{4}-12-/.test(targetFechaIso);
     const esDomingo = new Date(`${targetFechaIso}T12:00:00-05:00`).getDay() === 0;
@@ -2259,7 +2272,7 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
   const obtenerHorariosDisponiblesCitaPopover = (citaRef: Reserva): OpcionHorarioCita[] => {
     if (!citaRef || !citaRef.fecha_inicio) return [];
     const fechaCitaIso = obtenerFechaBogotaIso(citaRef.fecha_inicio);
-    if (fechaCitaIso < hoyStr || esDomingoCerradoIso(fechaCitaIso)) return [];
+    if (fechaCitaIso < hoyStr || esFechaCierreTemporalIso(fechaCitaIso) || esDomingoCerradoIso(fechaCitaIso)) return [];
 
     const duracionMinutos = obtenerDuracionMinutosCita(citaRef.fecha_inicio, citaRef.fecha_fin);
     const horaActual = obtenerHoraMinutosBogota(citaRef.fecha_inicio);
@@ -3086,6 +3099,12 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
       setPopoverCita(null);
     }
 
+    // Validar cierre temporal (1 al 11 de enero de 2027)
+    if (esFechaCierreTemporalIso(fechaIso)) {
+      mostrarNotificacionRealtime(MENSAJE_CIERRE_TEMPORAL_DASH);
+      return;
+    }
+
     // Validar fecha u hora pasada
     if (fechaIso < hoyStr) {
       mostrarNotificacionRealtime('⚠️ No es posible agendar citas en fechas pasadas');
@@ -3134,13 +3153,14 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
     ahoraCheckMs: number,
     variante: 'diaria' | 'semanal'
   ) => {
-    const cerrado = esDomingoCerradoIso(fechaIso);
+    const cerradoTemporal = esFechaCierreTemporalIso(fechaIso);
+    const cerrado = cerradoTemporal || esDomingoCerradoIso(fechaIso);
     const esHoraAlmuerzo = h === 12;
 
     return (['00', '30'] as const).map((mm) => {
       const hStr = `${String(h).padStart(2, '0')}:${mm}`;
       const slotMs = new Date(`${fechaIso}T${hStr}:00-05:00`).getTime();
-      const habilitado = !(fechaIso < hoyStr || (esHoyCheck && slotMs <= ahoraCheckMs));
+      const habilitado = !cerradoTemporal && !(fechaIso < hoyStr || (esHoyCheck && slotMs <= ahoraCheckMs));
 
       return (
         <div
@@ -3151,16 +3171,27 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
           } ${
             variante === 'semanal' ? 'justify-center' : 'pl-2 sm:pl-3'
           } ${
-            esHoraAlmuerzo && !cerrado ? 'bg-amber-50/45' : ''
+            cerradoTemporal
+              ? 'bg-rose-100/65 cursor-not-allowed'
+              : esHoraAlmuerzo && !cerrado
+              ? 'bg-amber-50/45'
+              : ''
           } ${habilitado ? 'hover:bg-[#FCE8EF]/45 cursor-pointer' : ''}`}
           title={
-            habilitado
+            cerradoTemporal
+              ? MENSAJE_CIERRE_TEMPORAL_DASH
+              : habilitado
               ? esHoraAlmuerzo && !cerrado
                 ? `Hora de almuerzo (bloqueada para clientas) · Clic para agendar a las ${hStr}`
                 : `Clic para agendar a las ${hStr}`
               : undefined
           }
         >
+          {cerradoTemporal && h === 10 && mm === '00' && (
+            <span className="text-[10px] font-bold text-[#8C243B] bg-white/85 border border-[#F2C4D2] rounded-full px-2 py-0.5 select-none truncate shadow-sm">
+              🔒 Sin servicio
+            </span>
+          )}
           {esHoraAlmuerzo && !cerrado && mm === '00' && (
             <span className="text-[10px] font-semibold text-amber-800/75 select-none truncate px-1 group-hover/slot:hidden">
               🍽️ Almuerzo (solo staff)
@@ -5675,6 +5706,10 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
                     {/* Lista de Citas Asignadas a esta Manicurista (clic en espacio vacío agenda cita) */}
                     <div
                       onClick={() => {
+                        if (esFechaCierreTemporalIso(fechaSeleccionada)) {
+                          mostrarNotificacionRealtime(MENSAJE_CIERRE_TEMPORAL_DASH);
+                          return;
+                        }
                         if (esDomingoCerradoIso(fechaSeleccionada)) {
                           mostrarNotificacionRealtime('⚠️ Los domingos regulares el spa está cerrado (excepto en diciembre)');
                           return;
@@ -5686,16 +5721,33 @@ export const MimateNailsDashboard: React.FC<Props> = ({ onIrAWebReservas, comple
                         abrirModalAgendar(cancha.id, undefined, fechaSeleccionada);
                       }}
                       className={`p-3 space-y-2.5 flex-1 min-h-[220px] transition-colors ${
-                        fechaSeleccionada >= hoyStr && !esDomingoCerradoIso(fechaSeleccionada)
+                        esFechaCierreTemporalIso(fechaSeleccionada)
+                          ? 'bg-rose-50/80 cursor-not-allowed'
+                          : fechaSeleccionada >= hoyStr && !esDomingoCerradoIso(fechaSeleccionada)
                           ? 'hover:bg-[#FFF5F7]/45 cursor-pointer'
                           : ''
                       }`}
-                      title={fechaSeleccionada >= hoyStr ? `Clic en un espacio vacío para agendar con ${cancha.nombre}` : undefined}
+                      title={
+                        esFechaCierreTemporalIso(fechaSeleccionada)
+                          ? MENSAJE_CIERRE_TEMPORAL_DASH
+                          : fechaSeleccionada >= hoyStr
+                          ? `Clic en un espacio vacío para agendar con ${cancha.nombre}`
+                          : undefined
+                      }
                     >
                       {citasCancha.length === 0 ? (
                         <div className="text-center py-8 text-[#7D6870] space-y-1">
-                          <p className="text-xs font-semibold text-[#8C243B]">Sin citas para este día</p>
-                          <p className="text-[11px] opacity-70">Turnos libres disponibles</p>
+                          {esFechaCierreTemporalIso(fechaSeleccionada) ? (
+                            <>
+                              <p className="text-xs font-bold text-[#8C243B]">🔒 Día bloqueado (sin servicio)</p>
+                              <p className="text-[11px] opacity-80">Cerrado del 1 al 11 de enero de 2027</p>
+                            </>
+                          ) : (
+                            <>
+                              <p className="text-xs font-semibold text-[#8C243B]">Sin citas para este día</p>
+                              <p className="text-[11px] opacity-70">Turnos libres disponibles</p>
+                            </>
+                          )}
                         </div>
                       ) : (
                         citasCancha.map((cita) => {
