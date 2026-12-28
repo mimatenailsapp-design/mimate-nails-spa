@@ -247,6 +247,25 @@ export function esFechaDiciembre(fecha?: string | Date | null): boolean {
 }
 
 /**
+ * Determina si una fecha cae en un cierre temporal programado del spa
+ * (sin servicio del 1 al 11 de enero de 2027, inclusive).
+ */
+export function esFechaCierreTemporal(fecha?: string | Date | null): boolean {
+  if (!fecha) return false;
+  let isoDate = '';
+  if (typeof fecha === 'string') {
+    isoDate = fecha.trim().slice(0, 10);
+  } else if (fecha instanceof Date && !isNaN(fecha.getTime())) {
+    isoDate = fecha.toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return false;
+  return isoDate >= '2027-01-01' && isoDate <= '2027-01-11';
+}
+
+export const MENSAJE_CIERRE_TEMPORAL =
+  'Estaremos sin servicio del 1 al 11 de enero de 2027. Retomamos atención normal el 12 de enero 💕';
+
+/**
  * Determina si una fecha está cerrada por ser domingo regular.
  * REGLA DE TEMPORADA: Todos los domingos del mes de DICIEMBRE sí se trabaja y están habilitados.
  */

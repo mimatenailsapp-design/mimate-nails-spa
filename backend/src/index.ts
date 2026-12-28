@@ -19,6 +19,8 @@ import {
   getTitularLimpio,
   formatearCuentasRecaudoMensaje,
   esDiaCerradoPorDomingo,
+  esFechaCierreTemporal,
+  MENSAJE_CIERRE_TEMPORAL,
   esIdentificadorLid,
   extraerDigitosLid,
   obtenerNombreRealManicurista,
@@ -1452,6 +1454,9 @@ app.patch('/api/reservas/:id/horario', requireStaffAuth, async (req: Request, re
     }
 
     const fechaBogotaIso = dInicio.toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+    if (esFechaCierreTemporal(fechaBogotaIso)) {
+      return res.status(400).json({ error: MENSAJE_CIERRE_TEMPORAL });
+    }
     if (esDiaCerradoPorDomingo(fechaBogotaIso)) {
       return res.status(400).json({ error: 'Los domingos regulares el spa está cerrado' });
     }
@@ -2255,6 +2260,13 @@ app.get('/api/spa/slots', async (req: Request, res: Response) => {
 
   try {
     const duracion = Math.max(15, Math.min(360, parseInt(String(duracion_minutos || 45), 10)));
+    if (esFechaCierreTemporal(cleanDate)) {
+      return res.json({
+        date: cleanDate,
+        slots: [],
+        aviso: MENSAJE_CIERRE_TEMPORAL,
+      });
+    }
     if (esDiaCerradoPorDomingo(cleanDate)) {
       return res.json({
         date: cleanDate,
@@ -2477,6 +2489,9 @@ app.post('/api/spa/reservar', bookingLimiter, async (req: Request, res: Response
     const horaCierreMs = new Date(`${fecha}T${cierreStr}:00-05:00`).getTime();
 
     if (origenReal !== 'panel') {
+      if (esFechaCierreTemporal(fecha)) {
+        return res.status(400).json({ error: MENSAJE_CIERRE_TEMPORAL });
+      }
       if (esDiaCerradoPorDomingo(fecha)) {
         return res.status(400).json({
           error: 'Los domingos regulares el spa está cerrado (en diciembre sí trabajamos domingos).',
